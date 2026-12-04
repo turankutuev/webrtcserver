@@ -1,4 +1,6 @@
-import { $, connectSignaling, formatBitrate, lanStartBitrate, preferCodec, stereoOpus } from './common.js';
+import {
+  $, browserSummary, connectSignaling, describeError, formatBitrate, lanStartBitrate, preferCodec, report, stereoOpus,
+} from './common.js';
 
 const ui = {
   preview: $('#preview'),
@@ -19,7 +21,9 @@ const ui = {
   bitrateOut: $('#bitrateOut'),
   mode: $('#mode'),
   codec: $('#codec'),
-  audio: $('#audio'),
+  audioSource: $('#audioSource'),
+  audioInputs: $('#audioInputs'),
+  findAudio: $('#findAudio'),
   keyField: $('#keyField'),
   streamKey: $('#streamKey'),
 };
@@ -39,6 +43,8 @@ const state = {
   testPattern: null,
   /** Set when sound capture failed and we fell back to video only. */
   audioError: null,
+  /** Saved audio input that is not listed yet (needs the microphone permission first). */
+  pendingAudio: null,
 };
 
 // ---------- settings ----------
@@ -51,7 +57,7 @@ function settings() {
     bitrate: Number(ui.bitrate.value) * 1e6,
     mode: ui.mode.value,
     codec: ui.codec.value,
-    audio: ui.audio.checked,
+    audio: ui.audioSource.value, // 'system' | 'none' | 'dev:<deviceId>'
   };
 }
 
@@ -61,6 +67,10 @@ function loadSettings() {
     for (const [k, v] of Object.entries(s)) {
       const el = ui[k];
       if (!el) continue;
+      if (el === ui.audioSource && ![...el.options].some((o) => o.value === v)) {
+        state.pendingAudio = v;
+        continue;
+      }
       if (el.type === 'checkbox') el.checked = !!v;
       else el.value = v;
     }
@@ -70,7 +80,7 @@ function loadSettings() {
 
 function saveSettings() {
   const s = {};
-  for (const k of ['source', 'resolution', 'fps', 'bitrate', 'mode', 'codec', 'audio']) {
+  for (const k of ['source', 'resolution', 'fps', 'bitrate', 'mode', 'codec', 'audioSource']) {
     s[k] = ui[k].type === 'checkbox' ? ui[k].checked : ui[k].value;
   }
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
@@ -89,19 +99,28 @@ function scaleFor(track, targetHeight) {
 // ---------- capture ----------
 
 async function capture(s) {
+  state.audioError = null;
+  let stream;
   if (s.source === 'test') {
     state.testPattern = makeTestPattern(s.fps);
-    return state.testPattern.stream;
+    stream = state.testPattern.stream;
+  } else {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      throw new Error(
+        secureBroadcastUrl
+          ? `Screen capture needs HTTPS. Open ${secureBroadcastUrl} instead.`
+          : 'Screen capture needs HTTPS or localhost, and HTTPS is off on this server. Run the server on this PC, or enable HTTPS on it.',
+      );
+    }
+    stream = await captureScreen(s.fps, s.audio === 'system');
   }
-  if (!navigator.mediaDevices?.getDisplayMedia) {
-    throw new Error(
-      secureBroadcastUrl
-        ? `Screen capture needs HTTPS. Open ${secureBroadcastUrl} instead.`
-        : 'Screen capture needs HTTPS or localhost, and HTTPS is off on this server. Run the server on this PC, or enable HTTPS on it.',
-    );
-  }
+  if (s.audio.startsWith('dev:')) await addInputAudio(stream, s.audio.slice(4));
+  return stream;
+}
+
+async function captureScreen(fps, withSystemSound) {
   const options = (withAudio) => ({
-    video: { frameRate: { ideal: s.fps, max: s.fps }, cursor: 'always' },
+    video: { frameRate: { ideal: fps, max: fps }, cursor: 'always' },
     // Plain `true`: extra audio constraints make capture fail on some Windows setups.
     audio: withAudio,
     // Chrome/Edge hints; other browsers ignore them.
@@ -110,9 +129,7 @@ async function capture(s) {
     surfaceSwitching: 'include',
     monitorTypeSurfaces: 'include',
   });
-
-  state.audioError = null;
-  if (!s.audio) return navigator.mediaDevices.getDisplayMedia(options(false));
+  if (!withSystemSound) return navigator.mediaDevices.getDisplayMedia(options(false));
   try {
     return await navigator.mediaDevices.getDisplayMedia(options(true));
   } catch (err) {
@@ -120,20 +137,83 @@ async function capture(s) {
     if (err.name === 'NotAllowedError') throw err;
     // Typically "NotReadableError: Could not start audio source": Windows would not
     // let the browser record the sound output. Stream the picture without sound.
-    console.warn('Audio capture failed, retrying without audio:', err);
     state.audioError = err;
+    report('broadcaster', `system sound capture failed (${describeError(err)}), retrying without sound`);
     setHint('Sound could not be captured, so the stream will have no sound. Pick the screen again to continue.', true);
     return navigator.mediaDevices.getDisplayMedia(options(false));
   }
 }
 
+/** Adds sound from an audio input (Stereo Mix, virtual cable, microphone) to the stream. */
+async function addInputAudio(stream, deviceId) {
+  try {
+    const input = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        deviceId: { exact: deviceId },
+        // Game sound, not a voice call: no processing.
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: { ideal: 2 },
+      },
+    });
+    for (const t of input.getAudioTracks()) stream.addTrack(t);
+  } catch (err) {
+    state.audioError = err;
+    report('broadcaster', `audio input failed (${describeError(err)})`);
+  }
+}
+
+function describeCapture(stream) {
+  const v = stream.getVideoTracks()[0];
+  const vs = v?.getSettings() || {};
+  const parts = [`video "${v?.label || '?'}" ${vs.width || '?'}x${vs.height || '?'}${vs.displaySurface ? ' ' + vs.displaySurface : ''}`];
+  const audio = stream.getAudioTracks();
+  if (!audio.length) parts.push('NO audio track');
+  for (const t of audio) {
+    const as = t.getSettings();
+    parts.push(`audio "${t.label || '?'}" ${t.readyState}${t.muted ? ' muted' : ''} ${as.sampleRate || '?'}Hz ${as.channelCount || '?'}ch`);
+  }
+  return parts.join('; ');
+}
+
 function audioHelp(err) {
-  const reason = err ? ` (${err.name}: ${err.message})` : '';
+  const reason = err ? ` (${describeError(err)})` : '';
   return (
-    `Streaming without sound${reason}. To fix: in Windows Sound settings, make sure an output device is selected ` +
-    'and working (speakers or headphones plugged in), turn off "Allow applications to take exclusive control" for it, ' +
-    'close apps that use the audio device exclusively, restart the browser, then Stop and Start again.'
+    `Streaming without sound${reason}. Try: in Windows Sound settings pick a working output device and turn off ` +
+    '“Allow applications to take exclusive control” for it, then restart the browser. If system sound keeps failing, ' +
+    'set Sound to an audio input such as Stereo Mix or a virtual cable.'
   );
+}
+
+async function listAudioInputs(ask) {
+  try {
+    if (ask) {
+      // Device names are only visible after the microphone permission is granted.
+      const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+      probe.getTracks().forEach((t) => t.stop());
+    }
+    const preferred = /stereo mix|what u hear|cable output|vb-audio|voicemeeter|loopback/i;
+    const devices = (await navigator.mediaDevices.enumerateDevices())
+      .filter((d) => d.kind === 'audioinput' && d.label && !['default', 'communications'].includes(d.deviceId))
+      .sort((a, b) => Number(preferred.test(b.label)) - Number(preferred.test(a.label)));
+    ui.audioInputs.replaceChildren(...devices.map((d) => new Option(d.label, 'dev:' + d.deviceId)));
+    ui.audioInputs.hidden = !devices.length;
+    if (state.pendingAudio && [...ui.audioSource.options].some((o) => o.value === state.pendingAudio)) {
+      ui.audioSource.value = state.pendingAudio;
+      state.pendingAudio = null;
+    }
+    if (ask) {
+      if (devices.length) {
+        setHint(`Found ${devices.length} audio input(s). Pick one under Sound.`);
+        ui.audioSource.focus();
+      } else {
+        setHint('No audio inputs found. Enable Stereo Mix (Control Panel › Sound › Recording › right-click › Show disabled devices) or install a virtual cable.', true);
+      }
+    }
+  } catch (err) {
+    if (ask) setHint('Could not list audio inputs: ' + describeError(err), true);
+  }
 }
 
 /** Moving test card with a millisecond clock, so you can eyeball latency on a viewer. */
@@ -201,12 +281,15 @@ async function start() {
   }
   ui.start.disabled = true;
   setHint('');
+  const soundLabel = ui.audioSource.selectedOptions[0]?.textContent || s.audio;
+  report('broadcaster', `start: ${browserSummary()}, source=${s.source}, sound=${soundLabel}`);
 
   let stream;
   try {
     stream = await capture(s);
   } catch (err) {
     ui.start.disabled = false;
+    report('broadcaster', `capture failed: ${describeError(err)}`);
     if (err.name !== 'NotAllowedError') setHint(err.message || String(err), true);
     else if (state.audioError) setHint(audioHelp(state.audioError), true);
     return;
@@ -215,16 +298,18 @@ async function start() {
   state.stream = stream;
   const video = stream.getVideoTracks()[0];
   video.contentHint = s.mode === 'detail' ? 'detail' : 'motion';
-  video.addEventListener('ended', stop);
+  video.addEventListener('ended', () => stop('the browser ended the screen share (Stop sharing, or the shared window closed)'));
+  report('broadcaster', 'captured: ' + describeCapture(stream));
 
   if (state.audioError) {
     setHint(audioHelp(state.audioError), true);
-  } else if (s.audio && s.source === 'screen' && !stream.getAudioTracks().length) {
-    setHint('No audio was shared. To include game sound, share the entire screen and switch on “Also share system audio”.');
+  } else if (s.audio === 'system' && s.source === 'screen' && !stream.getAudioTracks().length) {
+    setHint('No sound was shared. Share the Entire screen and switch on “Also share system audio” in the picker, or pick an audio input under Sound.', true);
   }
   for (const track of stream.getAudioTracks()) {
     // The audio device can fail after capture started (device unplugged, driver reset).
     track.addEventListener('ended', () => {
+      report('broadcaster', `audio track ended: "${track.label}"`);
       if (state.stream === stream) setHint(audioHelp(null).replace('Streaming without sound', 'Sound stopped'), true);
     });
   }
@@ -234,7 +319,7 @@ async function start() {
   ui.start.hidden = true;
   ui.start.disabled = false;
   ui.stop.hidden = false;
-  for (const el of [ui.source, ui.codec, ui.audio, ui.streamKey]) el.disabled = true;
+  for (const el of [ui.source, ui.codec, ui.audioSource, ui.findAudio, ui.streamKey]) el.disabled = true;
 
   state.signaling = connectSignaling('broadcaster', {
     hello() {
@@ -242,11 +327,11 @@ async function start() {
       setStatus('live');
     },
     rejected({ reason }) {
-      stop();
+      stop('server rejected: ' + reason);
       setHint(reason, true);
     },
     kicked({ reason }) {
-      stop();
+      stop('kicked: ' + reason);
       setHint(reason, true);
     },
     disconnected() {
@@ -268,7 +353,8 @@ async function start() {
   state.statsTimer = setInterval(collectStats, 1000);
 }
 
-function stop() {
+function stop(reason = 'Stop button') {
+  if (state.stream) report('broadcaster', 'stopped: ' + reason);
   clearInterval(state.statsTimer);
   state.statsTimer = null;
   state.signaling?.close();
@@ -285,7 +371,7 @@ function stop() {
   ui.start.disabled = false;
   ui.stop.hidden = true;
   ui.viewerCount.textContent = '0';
-  for (const el of [ui.source, ui.codec, ui.audio, ui.streamKey]) el.disabled = false;
+  for (const el of [ui.source, ui.codec, ui.audioSource, ui.findAudio, ui.streamKey]) el.disabled = false;
   setStatus('offline');
   renderRows();
 }
@@ -323,7 +409,10 @@ async function createPeer(id, ip) {
     if (e.candidate) state.signaling?.post(id, 'candidate', e.candidate.toJSON());
   };
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'connected') applyEncoding(peer);
+    if (pc.connectionState === 'connected') {
+      applyEncoding(peer);
+      setTimeout(() => reportPeerAudio(peer), 5000);
+    }
     if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
       // The viewer notices too and asks for a fresh offer.
       if (state.peers.get(id) === peer) closePeer(id);
@@ -366,6 +455,24 @@ function closePeer(id) {
 function closeAllPeers() {
   for (const id of [...state.peers.keys()]) closePeer(id);
   renderRows();
+}
+
+async function reportPeerAudio(peer) {
+  if (state.peers.get(peer.id) !== peer) return;
+  const sender = peer.pc.getSenders().find((x) => x.track?.kind === 'audio');
+  if (!sender) {
+    report('broadcaster', `viewer ${peer.ip}: connected, video only (no sound to send)`);
+    return;
+  }
+  const stats = await sender.getStats().catch(() => null);
+  let out, src;
+  stats?.forEach((x) => {
+    if (x.type === 'outbound-rtp') out = x;
+    if (x.type === 'media-source') src = x;
+  });
+  const level = src?.audioLevel;
+  report('broadcaster', `viewer ${peer.ip}: connected, sound sent ${out?.bytesSent ?? '?'} bytes, ` +
+    `input level ${level != null ? level.toFixed(3) : '?'}${level === 0 ? ' (SILENT: nothing is playing on the captured device)' : ''}`);
 }
 
 async function applyEncoding(peer) {
@@ -518,13 +625,15 @@ ui.copyUrl.addEventListener('click', async () => {
 
 ui.bitrate.addEventListener('input', () => (ui.bitrateOut.textContent = ui.bitrate.value + ' Mbps'));
 for (const el of document.querySelectorAll('[data-live]')) el.addEventListener('change', applyLiveSettings);
-for (const el of [ui.source, ui.codec, ui.audio]) el.addEventListener('change', saveSettings);
+for (const el of [ui.source, ui.codec, ui.audioSource]) el.addEventListener('change', saveSettings);
+ui.findAudio.addEventListener('click', () => listAudioInputs(true));
 ui.start.addEventListener('click', start);
-ui.stop.addEventListener('click', stop);
+ui.stop.addEventListener('click', () => stop('Stop button'));
 
 loadSettings();
 setStatus('offline');
 loadServerInfo();
+listAudioInputs(false);
 
 // For debugging from the browser console.
 window.lanStream = state;

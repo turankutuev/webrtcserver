@@ -271,6 +271,32 @@ async function handleSignal(req, res) {
   return json(res, 200, { ok: true });
 }
 
+// ---------- POST /api/diag { role, msg }: browser-side events into the server log ----------
+
+const diagBudget = new Map(); // ip -> { count, since }
+
+async function handleDiag(req, res) {
+  const ip = cleanIp(req.socket.remoteAddress);
+  const now = Date.now();
+  const b = diagBudget.get(ip) || { count: 0, since: now };
+  if (now - b.since > 10000) Object.assign(b, { count: 0, since: now });
+  b.count++;
+  diagBudget.set(ip, b);
+  if (b.count > 30) return json(res, 429, { error: 'slow down' });
+
+  let msg;
+  try {
+    msg = JSON.parse(await readBody(req));
+  } catch {
+    return json(res, 400, { error: 'bad request' });
+  }
+  const role = msg.role === 'broadcaster' ? 'broadcaster' : 'viewer';
+  // eslint-disable-next-line no-control-regex
+  const text = String(msg.msg || '').replace(/[\x00-\x1f\x7f]+/g, ' ').slice(0, 500);
+  if (text) log(`  ${role} ${ip}: ${text}`);
+  return json(res, 200, { ok: true });
+}
+
 // ---------- static files ----------
 
 function serveStatic(req, res, pathname) {
@@ -304,6 +330,9 @@ function handler(req, res) {
   if (req.method === 'GET' && url.pathname === '/events') return handleEvents(req, res, url);
   if (req.method === 'POST' && url.pathname === '/signal') {
     return handleSignal(req, res).catch(() => json(res, 500, { error: 'server error' }));
+  }
+  if (req.method === 'POST' && url.pathname === '/api/diag') {
+    return handleDiag(req, res).catch(() => json(res, 500, { error: 'server error' }));
   }
   if (req.method === 'GET' && url.pathname === '/api/status') {
     const ips = lanAddresses();

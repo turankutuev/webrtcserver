@@ -36,6 +36,36 @@ export function connectSignaling(role, handlers, params = {}) {
   return { es, post, close: () => es.close() };
 }
 
+/** Sends a one-line event to the server log (docker compose logs), for troubleshooting. */
+export function report(role, msg) {
+  console.info('[report]', msg);
+  fetch('/api/diag', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role, msg }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+/** "Chrome 131 / Windows" style summary of this browser. */
+export function browserSummary() {
+  const ua = navigator.userAgent;
+  const browsers = [['Edge', /Edg\/(\d+)/], ['Opera', /OPR\/(\d+)/], ['Chrome', /Chrome\/(\d+)/],
+    ['Firefox', /Firefox\/(\d+)/], ['Safari', /Version\/(\d+).*Safari/]];
+  let name = 'unknown browser';
+  for (const [label, re] of browsers) {
+    const m = ua.match(re);
+    if (m) { name = `${label} ${m[1]}`; break; }
+  }
+  const os = /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'macOS' : /Android/.test(ua) ? 'Android'
+    : /iPhone|iPad/.test(ua) ? 'iOS' : /Linux/.test(ua) ? 'Linux' : 'unknown OS';
+  return `${name} / ${os}`;
+}
+
+export function describeError(err) {
+  return err ? `${err.name || 'Error'}: ${err.message || err}` : 'unknown error';
+}
+
 export function formatBitrate(bps) {
   if (!Number.isFinite(bps) || bps <= 0) return '—';
   if (bps >= 1e6) return (bps / 1e6).toFixed(1) + ' Mbps';

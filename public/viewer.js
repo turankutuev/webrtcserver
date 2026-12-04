@@ -1,4 +1,4 @@
-import { $, connectSignaling, formatBitrate } from './common.js';
+import { $, browserSummary, connectSignaling, describeError, formatBitrate, report } from './common.js';
 
 const ui = {
   player: $('#player'),
@@ -23,6 +23,7 @@ const state = {
   pending: [],
   live: false,
   retryTimer: null,
+  reportTimer: null,
   prevStats: null,
 };
 
@@ -105,6 +106,8 @@ function createPeer() {
     if (st === 'connected') {
       setBadge('live');
       hideOverlay();
+      clearTimeout(state.reportTimer);
+      state.reportTimer = setTimeout(reportAudio, 5000);
     } else if (st === 'disconnected') {
       setBadge('connecting');
       showOverlay('Connection interrupted…');
@@ -141,7 +144,8 @@ function scheduleRejoin() {
 async function play() {
   try {
     await ui.video.play();
-  } catch {
+  } catch (err) {
+    report('viewer', `play() failed: ${describeError(err)}`);
     // Autoplay blocked even when muted (rare). Wait for a click.
     showOverlay('Click to start watching', false);
     ui.overlay.addEventListener('click', () => { hideOverlay(); play(); }, { once: true });
@@ -158,7 +162,24 @@ ui.unmute.addEventListener('click', () => {
   ui.video.volume = Number(ui.volume.value);
   updateAudioUi(true);
   play();
+  setTimeout(reportAudio, 3000);
 });
+
+/** Tells the server log what this viewer receives, to find where sound gets lost. */
+async function reportAudio() {
+  if (!state.pc || state.pc.connectionState !== 'connected') return;
+  const tracks = ui.video.srcObject?.getTracks().map((t) => t.kind).join('+') || 'nothing';
+  const stats = await state.pc.getStats().catch(() => null);
+  let a;
+  stats?.forEach((x) => {
+    if (x.type === 'inbound-rtp' && x.kind === 'audio') a = x;
+  });
+  const sound = a
+    ? `received ${a.bytesReceived} bytes, level ${a.audioLevel != null ? a.audioLevel.toFixed(3) : '?'}`
+    : 'not received';
+  const player = ui.video.muted ? 'MUTED (Unmute not clicked yet)' : `unmuted, volume ${ui.video.volume}`;
+  report('viewer', `${browserSummary()}: playing ${tracks}; sound ${sound}; player ${player}${ui.video.paused ? ', PAUSED' : ''}`);
+}
 
 ui.volume.addEventListener('input', () => {
   ui.video.volume = Number(ui.volume.value);

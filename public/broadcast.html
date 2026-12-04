@@ -105,10 +105,16 @@
         </select>
       </label>
 
-      <label class="check">
-        <input id="audio" type="checkbox" checked>
-        <span>Share system audio <small class="muted">(Chrome/Edge on Windows: tick “Share system audio” in the picker)</small></span>
-      </label>
+      <div class="field">
+        <label for="audioSource"><span>Sound</span></label>
+        <select id="audioSource">
+          <option value="system" selected>System sound (from the screen share)</option>
+          <option value="none">No sound</option>
+          <optgroup label="Audio inputs" id="audioInputs" hidden></optgroup>
+        </select>
+        <button class="ghost small" id="findAudio" type="button">Show audio inputs (Stereo Mix, virtual cable)…</button>
+        <small class="muted">If system sound doesn't work, enable <b>Stereo Mix</b> in Windows or install a virtual cable, then pick it here.</small>
+      </div>
 
       <div class="actions">
         <button id="startBtn" class="primary" type="button">Start streaming</button>

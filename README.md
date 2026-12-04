@@ -74,10 +74,10 @@ The page starts playing as soon as the stream goes live, and reconnects by itsel
 | Bitrate per viewer | 8–15 Mbps looks good at 1080p60. On a gigabit LAN you can go higher. |
 | When the network or CPU can't keep up | “Keep frame rate” for games, “Keep sharpness” for text. |
 | Video codec | H.264 is usually hardware encoded (NVENC, Quick Sync, AMF), so it costs the game the least. |
-| Share system audio | Chrome/Edge on Windows, when sharing the entire screen. |
+| Sound | *System sound* (Chrome/Edge on Windows, when sharing the entire screen), *No sound*, or an audio input such as Stereo Mix or a virtual cable (press *Show audio inputs* first). |
 
 Resolution, frame rate, bitrate and the frame-rate/sharpness choice can be changed while live.
-Source, codec, audio and the key need Stop → Start.
+Source, codec, sound and the key need Stop → Start.
 
 The broadcast page lists every viewer with bitrate, resolution, fps, encoder,
 and what limits quality (`cpu` or `bandwidth`) if anything.
@@ -163,6 +163,16 @@ without sound and asks you to pick the screen once more. To get sound back: in W
 settings select a working output device (speakers or headphones plugged in), turn off
 *Allow applications to take exclusive control* for it, close apps that hold the audio device,
 restart the browser, then Stop and Start again.
+
+If system sound still fails, use an audio input instead:
+1. Enable **Stereo Mix**: Control Panel › Sound › Recording, right-click › *Show disabled devices*,
+   right-click *Stereo Mix* › *Enable*. (Not every sound card has it; a free virtual cable such as
+   VB-CABLE works everywhere: set the cable as the Windows output and pick *CABLE Output* here.)
+2. On the broadcast page press **Show audio inputs…**, allow the microphone prompt, and choose it under **Sound**.
+
+**Still no sound? Check the log.** Both pages report what happens to the sound:
+`docker compose logs --tail 50` shows lines like `sound sent … bytes, input level 0.000 (SILENT…)`
+(the observer captures silence: wrong device) or `player MUTED (Unmute not clicked yet)` (viewer side).
 
 **Black screen when capturing a fullscreen game.**
 Some games in exclusive fullscreen can't be captured. Switch the game to *borderless window*,
