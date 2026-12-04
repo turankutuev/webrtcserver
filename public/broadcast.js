@@ -755,6 +755,10 @@ async function loadServerInfo() {
   if (urls.length > 1) ui.watchUrl.title = 'Also: ' + urls.slice(1).join(', ');
   if (st.httpsPort) secureBroadcastUrl = `https://${location.hostname}:${st.httpsPort}/broadcast`;
 
+  if (st.source === 'obs') {
+    setHint('OBS is streaming right now. Starting here takes the viewers over from OBS until you press Stop.');
+  }
+
   if (IS_LOCAL) return;
   ui.keyField.hidden = false;
   ui.streamKey.value = localStorage.getItem(STREAM_KEY_KEY) || '';

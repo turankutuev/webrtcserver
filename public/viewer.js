@@ -28,6 +28,9 @@ const state = {
   broadcasterId: null,
   pending: [],
   live: false,
+  source: null, // 'browser' (peer-to-peer from the broadcast page) or 'obs' (MediaMTX)
+  whepUrl: null,
+  ownStream: null,
   retryTimer: null,
   reportTimer: null,
   prevStats: null,
@@ -47,13 +50,17 @@ state.signaling = connectSignaling('viewer', {
     resetPeer();
     showOverlay('Waiting for the stream…');
   },
-  live() {
+  live({ source } = {}) {
     state.live = true;
+    state.source = source || 'browser';
     setBadge('connecting');
     showOverlay('Connecting to stream…');
+    if (state.source === 'obs') startWhep();
+    else resetPeer(); // the broadcaster sends an offer
   },
   offline() {
     state.live = false;
+    state.source = null;
     resetPeer();
     setBadge('offline');
     showOverlay('The stream is offline. This page will start playing as soon as it goes live.', false);
@@ -101,7 +108,12 @@ function createPeer() {
       else if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
     } catch { /* not supported */ }
 
-    const stream = e.streams[0] || new MediaStream([e.track]);
+    // Keep video and sound in one stream even when the sender doesn't group them.
+    let stream = e.streams[0];
+    if (!stream) {
+      stream = state.ownStream ||= new MediaStream();
+      stream.addTrack(e.track);
+    }
     if (ui.video.srcObject !== stream) ui.video.srcObject = stream;
     play();
   };
@@ -135,6 +147,11 @@ function resetPeer() {
   clearTimeout(state.retryTimer);
   state.pending = [];
   state.prevStats = null;
+  state.ownStream = null;
+  if (state.whepUrl) {
+    fetch(state.whepUrl, { method: 'DELETE', keepalive: true }).catch(() => {});
+    state.whepUrl = null;
+  }
   if (state.pc) {
     state.pc.onconnectionstatechange = null;
     state.pc.close();
@@ -147,8 +164,56 @@ function resetPeer() {
 function scheduleRejoin() {
   clearTimeout(state.retryTimer);
   state.retryTimer = setTimeout(() => {
-    if (state.live) state.signaling.post(null, 'rejoin', null);
+    if (!state.live) return;
+    if (state.source === 'obs') startWhep();
+    else state.signaling.post(null, 'rejoin', null);
   }, 2000);
+}
+
+/** Plays the OBS stream: one WHEP request to the server, which passes it to MediaMTX. */
+async function startWhep() {
+  resetPeer();
+  state.broadcasterId = null;
+  const pc = createPeer();
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+  try {
+    await pc.setLocalDescription(await pc.createOffer());
+    await iceGathered(pc);
+    if (state.pc !== pc) return;
+    const res = await fetch('/whep', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sdp' },
+      body: pc.localDescription.sdp,
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`server said ${res.status} ${text.slice(0, 120)}`);
+    const where = res.headers.get('Location');
+    if (state.pc !== pc) {
+      if (where) fetch(where, { method: 'DELETE', keepalive: true }).catch(() => {});
+      return;
+    }
+    state.whepUrl = where;
+    await pc.setRemoteDescription({ type: 'answer', sdp: text });
+  } catch (err) {
+    if (state.pc !== pc) return;
+    report('viewer', `could not join the OBS stream: ${describeError(err)}`);
+    showOverlay('Could not connect. Retrying…');
+    scheduleRejoin();
+  }
+}
+
+function iceGathered(pc) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      if (pc.iceGatheringState !== 'complete') return;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(resolve, 1500); // LAN addresses come first; don't wait for more
+    pc.addEventListener('icegatheringstatechange', done);
+  });
 }
 
 // ---------- playback ----------
@@ -247,7 +312,7 @@ async function reportAudio() {
     ? `received ${a.bytesReceived} bytes, level ${a.audioLevel != null ? a.audioLevel.toFixed(3) : '?'}`
     : 'not received';
   const player = ui.video.muted ? 'MUTED (Unmute not clicked yet)' : `unmuted, volume ${ui.video.volume}`;
-  report('viewer', `${browserSummary()}: playing ${tracks}; sound ${sound}; player ${player}${ui.video.paused ? ', PAUSED' : ''}`);
+  report('viewer', `${browserSummary()}: ${state.source === 'obs' ? 'OBS stream' : 'browser stream'}, playing ${tracks}; sound ${sound}; player ${player}${ui.video.paused ? ', PAUSED' : ''}`);
 }
 
 function toggleFullscreen() {

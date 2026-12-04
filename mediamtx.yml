@@ -1,0 +1,36 @@
+# MediaMTX: receives the OBS stream (WHIP) and passes it on to the viewers (WHEP).
+#
+# Its HTTP side only listens on 127.0.0.1: OBS and the browsers reach it through the
+# LAN Screen Stream server (/whip and /whep), which checks the stream key.
+# Video and sound go directly between MediaMTX and OBS/browsers over UDP 8189.
+
+logLevel: info
+
+api: yes
+apiAddress: 127.0.0.1:9997
+
+webrtc: yes
+webrtcAddress: 127.0.0.1:8889
+webrtcLocalUDPAddress: :8189
+# Don't offer Docker bridge addresses to OBS and the viewers.
+webrtcIPsFromInterfacesExcludeList: [docker0]
+
+rtsp: no
+rtmp: no
+hls: no
+srt: no
+moq: no
+
+authInternalUsers:
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: publish
+        path: live
+      - action: read
+        path: live
+      - action: api
+
+paths:
+  live: {}

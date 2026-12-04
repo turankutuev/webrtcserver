@@ -9,6 +9,9 @@
  *   (Server-Sent Events down, HTTP POST up). No npm dependencies.
  * - Video never passes through this server: it goes peer-to-peer
  *   from the broadcasting browser to each viewer over the LAN.
+ * - OBS can stream instead (WHIP to /whip). That stream goes to MediaMTX,
+ *   which sends it to the viewers (WHEP via /whep). This server checks the
+ *   stream key and tells viewers which stream is live.
  * - Listens on HTTP (viewers) and HTTPS (broadcaster on another PC:
  *   browsers only allow screen capture on localhost or HTTPS).
  */
@@ -31,6 +34,10 @@ const TLS_CERT = process.env.TLS_CERT || path.join(DATA_DIR, 'certs', 'cert.pem'
 const TLS_KEY = process.env.TLS_KEY || path.join(DATA_DIR, 'certs', 'key.pem');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const MAX_BODY = 256 * 1024;
+// MediaMTX (OBS streaming). Empty = OBS streaming off.
+const MEDIA_URL = (process.env.MEDIA_URL || '').replace(/\/+$/, '');
+const MEDIA_API = (process.env.MEDIA_API || '').replace(/\/+$/, '');
+const MEDIA_PATH = 'live';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -45,6 +52,7 @@ const MIME = {
 const clients = new Map();
 let broadcasterId = null;
 let httpsEnabled = false;
+let obsLive = false;
 
 // ---------- helpers ----------
 
@@ -85,6 +93,19 @@ function viewers() {
 
 function broadcaster() {
   return broadcasterId ? clients.get(broadcasterId) : null;
+}
+
+/** Which stream viewers should play: the browser broadcaster wins over OBS. */
+function liveSource() {
+  return broadcaster() ? 'browser' : obsLive ? 'obs' : null;
+}
+
+/** Tells a viewer what is live now (and the broadcaster about the viewer). */
+function introduce(v) {
+  const source = liveSource();
+  if (!source) return send(v, 'offline', {});
+  send(v, 'live', { source });
+  if (source === 'browser') send(broadcaster(), 'viewer-joined', { id: v.id, ip: v.ip });
 }
 
 function announceViewerCount() {
@@ -201,19 +222,11 @@ function handleEvents(req, res, url) {
     }
     broadcasterId = client.id;
     log(`broadcaster connected (${ip})`);
-    for (const v of viewers()) {
-      send(v, 'live', {});
-      send(client, 'viewer-joined', { id: v.id, ip: v.ip });
-    }
+    if (obsLive) log('browser broadcast takes over from OBS until it stops');
+    for (const v of viewers()) introduce(v);
   } else {
     log(`viewer connected (${ip}) — ${viewers().length} watching`);
-    const b = broadcaster();
-    if (b) {
-      send(client, 'live', {});
-      send(b, 'viewer-joined', { id: client.id, ip: client.ip });
-    } else {
-      send(client, 'offline', {});
-    }
+    introduce(client);
   }
   announceViewerCount();
 
@@ -228,8 +241,8 @@ function dropClient(id, { silent = false } = {}) {
 
   if (client.role === 'broadcaster' && broadcasterId === id) {
     broadcasterId = null;
-    if (!silent) log('broadcaster disconnected');
-    for (const v of viewers()) send(v, 'offline', {});
+    if (!silent) log('broadcaster disconnected' + (obsLive ? '; viewers go back to the OBS stream' : ''));
+    if (!silent) for (const v of viewers()) introduce(v);
   } else if (client.role === 'viewer') {
     send(broadcaster(), 'viewer-left', { id });
     log(`viewer left (${client.ip}) — ${viewers().length} watching`);
@@ -269,6 +282,90 @@ async function handleSignal(req, res) {
   if (type !== 'offer' && type !== 'candidate') return json(res, 400, { error: 'bad type' });
   send(to, 'signal', { from: from.id, type, data: unmaskMdns(msg.data, reachableIp(from, to)) });
   return json(res, 200, { ok: true });
+}
+
+// ---------- OBS: /whip (OBS) and /whep (viewers), proxied to MediaMTX ----------
+
+async function handleMedia(req, res, url, kind) {
+  if (!MEDIA_URL) {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    return res.end('OBS streaming is not set up on this server (MEDIA_URL is empty).');
+  }
+  const ip = cleanIp(req.socket.remoteAddress);
+  const sub = url.pathname.slice(kind.length + 1); // '' or '/<session>'
+  if (sub && !/^\/[\w-]+$/.test(sub)) {
+    res.writeHead(404);
+    return res.end();
+  }
+
+  // Only a new OBS session needs the key; later requests name a secret session id.
+  if (kind === 'whip' && req.method === 'POST') {
+    const auth = String(req.headers.authorization || '');
+    const key = auth.startsWith('Bearer ') ? auth.slice(7).trim() : url.searchParams.get('key');
+    const reason = broadcastDenied(ip, key);
+    if (reason) {
+      log(`OBS rejected (${ip}): ${reason}${key ? '' : ' (no Bearer token set in OBS)'}`);
+      res.writeHead(401, { 'Content-Type': 'text/plain' });
+      return res.end(reason);
+    }
+  }
+
+  let body;
+  if (req.method === 'POST' || req.method === 'PATCH') {
+    body = await readBody(req);
+    // Chrome hides its LAN IP behind mDNS names that MediaMTX can't resolve.
+    if (req.method === 'POST' && !isLoopback(ip) && !ip.includes(':')) body = body.replace(MDNS_RE, ip);
+  }
+  const headers = {};
+  for (const h of ['content-type', 'if-match']) if (req.headers[h]) headers[h] = req.headers[h];
+
+  let r;
+  try {
+    r = await fetch(`${MEDIA_URL}/${MEDIA_PATH}/${kind}${sub}`, {
+      method: req.method, headers, body, signal: AbortSignal.timeout(10000),
+    });
+  } catch (err) {
+    log(`media server not reachable (${err.cause?.code || err.message}); is the "media" container running?`);
+    res.writeHead(502, { 'Content-Type': 'text/plain' });
+    return res.end('The media server is not running.');
+  }
+  const text = await r.text();
+  if (kind === 'whip' && req.method === 'POST') {
+    log(r.ok ? `OBS connected (${ip})` : `OBS connection failed (${ip}): media server said ${r.status} ${text.slice(0, 200)}`);
+  } else if (kind === 'whep' && req.method === 'POST' && !r.ok) {
+    log(`viewer ${ip}: could not join the OBS stream: media server said ${r.status} ${text.slice(0, 200)}`);
+  }
+
+  const out = { 'Cache-Control': 'no-store' };
+  for (const h of ['content-type', 'etag', 'link', 'accept-patch']) {
+    const v = r.headers.get(h);
+    if (v) out[h] = v;
+  }
+  const loc = r.headers.get('location');
+  if (loc) out.location = `/${kind}/${loc.split('?')[0].split('/').pop()}`;
+  res.writeHead(r.status, out);
+  res.end(text);
+}
+
+/** Polls MediaMTX: is OBS publishing? Tells viewers when that changes. */
+async function pollObs() {
+  let info = null;
+  try {
+    const r = await fetch(`${MEDIA_API}/v3/paths/get/${MEDIA_PATH}`, { signal: AbortSignal.timeout(2000) });
+    if (r.ok) info = await r.json();
+  } catch { /* media server down: treat as not live */ }
+  const ready = !!info?.ready;
+  if (ready === obsLive) return;
+  obsLive = ready;
+  if (ready) {
+    const tracks = (info.tracks || []).map((t) => (typeof t === 'string' ? t : t.codec || '?'));
+    const audio = tracks.some((t) => /opus|g711|g722|pcm|aac|mpeg-?4 ?audio/i.test(t));
+    log(`OBS stream is live: ${tracks.join(' + ') || 'no tracks'}${audio ? '' : ' (NO SOUND: add an audio source in OBS)'}` +
+      (broadcaster() ? '; viewers stay on the browser broadcast until it stops' : ''));
+  } else {
+    log('OBS stream stopped');
+  }
+  if (!broadcaster()) for (const v of viewers()) introduce(v);
 }
 
 // ---------- POST /api/diag { role, msg }: browser-side events into the server log ----------
@@ -334,10 +431,20 @@ function handler(req, res) {
   if (req.method === 'POST' && url.pathname === '/api/diag') {
     return handleDiag(req, res).catch(() => json(res, 500, { error: 'server error' }));
   }
+  for (const kind of ['whip', 'whep']) {
+    if (url.pathname === '/' + kind || url.pathname.startsWith(`/${kind}/`)) {
+      return handleMedia(req, res, url, kind).catch((err) => {
+        log(`${kind} error: ${err.message}`);
+        if (!res.headersSent) json(res, 500, { error: 'server error' });
+      });
+    }
+  }
   if (req.method === 'GET' && url.pathname === '/api/status') {
     const ips = lanAddresses();
     return json(res, 200, {
-      live: !!broadcaster(),
+      live: !!liveSource(),
+      source: liveSource(),
+      obs: MEDIA_URL ? { live: obsLive, whip: ips.map((ip) => `http://${ip}:${PORT}/whip`) } : null,
       viewers: viewers().length,
       urls: ips.map((ip) => `http://${ip}:${PORT}`),
       httpsPort: httpsEnabled ? HTTPS_PORT : null,
@@ -443,6 +550,12 @@ async function main() {
   if (httpsEnabled) {
     const how = ALLOW_REMOTE_BROADCAST ? 'no key needed' : STREAM_KEY ? 'needs the stream key' : 'disabled until STREAM_KEY is set';
     console.log(`      from another PC:    https://${first}:${HTTPS_PORT}/broadcast  (${how})`);
+  }
+  if (MEDIA_URL) {
+    console.log('  OBS (Settings › Stream › Service: WHIP, Bearer token: the stream key):');
+    console.log(`      http://${first}:${PORT}/whip`);
+    setInterval(pollObs, 1000);
+    pollObs();
   }
   console.log('');
   if (process.argv.includes('--open')) openBrowser(`http://localhost:${PORT}/broadcast`);

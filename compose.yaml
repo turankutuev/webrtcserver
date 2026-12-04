@@ -12,8 +12,21 @@ services:
       PORT: ${PORT:-8080}
       HTTPS_PORT: ${HTTPS_PORT:-8443}
       STREAM_KEY: ${STREAM_KEY:?Set STREAM_KEY in .env (copy .env.example to .env)}
+      # OBS streaming goes through MediaMTX (the "media" service below).
+      MEDIA_URL: http://127.0.0.1:8889
+      MEDIA_API: http://127.0.0.1:9997
     volumes:
       - stream-data:/data
+
+  # Receives the OBS stream and sends it to every viewer (one upload from the OBS PC,
+  # however many people watch). Uses UDP port 8189 for video and sound.
+  media:
+    image: bluenviron/mediamtx:1.22.1
+    container_name: lan-screen-stream-media
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
 
 volumes:
   stream-data:
