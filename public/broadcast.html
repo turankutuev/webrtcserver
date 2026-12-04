@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Broadcast · LAN Screen Stream</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="broadcast">
+  <header class="topbar">
+    <div class="brand"><span class="dot" id="liveDot"></span> LAN Screen Stream <span class="muted">/ broadcast</span></div>
+    <div class="status" id="status">Offline</div>
+  </header>
+
+  <main class="layout">
+    <section class="stage">
+      <div class="preview">
+        <video id="preview" autoplay muted playsinline></video>
+        <div class="preview-empty" id="previewEmpty">
+          <p>Nothing is being shared.</p>
+          <p class="muted">Pick your settings and press <b>Start streaming</b>.</p>
+        </div>
+      </div>
+
+      <div class="share-links" id="shareLinks">
+        <span class="muted">Viewers open:</span>
+        <code id="watchUrl">—</code>
+        <button class="ghost small" id="copyUrl" type="button">Copy</button>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Viewers <span class="count" id="viewerCount">0</span></h2>
+        </div>
+        <table class="viewers">
+          <thead>
+            <tr><th>Address</th><th>State</th><th>Sending</th><th>Resolution</th><th>FPS</th><th>Encoder</th><th>Limited by</th></tr>
+          </thead>
+          <tbody id="viewerRows">
+            <tr class="empty"><td colspan="7">No one is watching yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <aside class="panel settings">
+      <h2>Stream settings</h2>
+
+      <label class="field" id="keyField" hidden>
+        <span>Stream key</span>
+        <input id="streamKey" type="password" autocomplete="current-password" placeholder="STREAM_KEY from the server">
+      </label>
+
+      <label class="field">
+        <span>Source</span>
+        <select id="source">
+          <option value="screen">Screen / window</option>
+          <option value="test">Test pattern (check viewers can connect)</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>Output resolution</span>
+        <select id="resolution" data-live>
+          <option value="0">Native</option>
+          <option value="1440">1440p</option>
+          <option value="1080" selected>1080p</option>
+          <option value="720">720p</option>
+          <option value="480">480p</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>Frame rate</span>
+        <select id="fps" data-live>
+          <option value="30">30 fps</option>
+          <option value="60" selected>60 fps</option>
+          <option value="120">120 fps (if your browser allows)</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>Bitrate per viewer <output id="bitrateOut">12 Mbps</output></span>
+        <input id="bitrate" type="range" min="2" max="50" step="1" value="12" data-live>
+      </label>
+
+      <label class="field">
+        <span>When the network or CPU can't keep up</span>
+        <select id="mode" data-live>
+          <option value="motion" selected>Keep frame rate (games)</option>
+          <option value="detail">Keep sharpness (slides, text)</option>
+          <option value="balanced">Balanced</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>Video codec</span>
+        <select id="codec">
+          <option value="">Auto</option>
+          <option value="video/H264">H.264 (usually hardware encoded)</option>
+          <option value="video/VP9">VP9</option>
+          <option value="video/VP8">VP8</option>
+          <option value="video/AV1">AV1</option>
+        </select>
+      </label>
+
+      <label class="check">
+        <input id="audio" type="checkbox" checked>
+        <span>Share system audio <small class="muted">(Chrome/Edge on Windows: tick “Share system audio” in the picker)</small></span>
+      </label>
+
+      <div class="actions">
+        <button id="startBtn" class="primary" type="button">Start streaming</button>
+        <button id="stopBtn" class="danger" type="button" hidden>Stop</button>
+      </div>
+
+      <p class="hint muted" id="hint"></p>
+    </aside>
+  </main>
+
+  <script type="module" src="/broadcast.js"></script>
+</body>
+</html>

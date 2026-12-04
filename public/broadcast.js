@@ -1,0 +1,494 @@
+import { $, connectSignaling, formatBitrate, lanStartBitrate, preferCodec, stereoOpus } from './common.js';
+
+const ui = {
+  preview: $('#preview'),
+  previewEmpty: $('#previewEmpty'),
+  status: $('#status'),
+  liveDot: $('#liveDot'),
+  viewerCount: $('#viewerCount'),
+  rows: $('#viewerRows'),
+  start: $('#startBtn'),
+  stop: $('#stopBtn'),
+  hint: $('#hint'),
+  watchUrl: $('#watchUrl'),
+  copyUrl: $('#copyUrl'),
+  source: $('#source'),
+  resolution: $('#resolution'),
+  fps: $('#fps'),
+  bitrate: $('#bitrate'),
+  bitrateOut: $('#bitrateOut'),
+  mode: $('#mode'),
+  codec: $('#codec'),
+  audio: $('#audio'),
+  keyField: $('#keyField'),
+  streamKey: $('#streamKey'),
+};
+
+const SETTINGS_KEY = 'lan-stream-settings';
+const STREAM_KEY_KEY = 'lan-stream-key';
+const IS_LOCAL = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+/** Filled from /api/status: where the HTTPS broadcast page lives, if anywhere. */
+let secureBroadcastUrl = '';
+
+const state = {
+  stream: null,
+  signaling: null,
+  /** viewerId -> { pc, ip, videoSender, pending: [], stats: {...}, prev } */
+  peers: new Map(),
+  statsTimer: null,
+  testPattern: null,
+};
+
+// ---------- settings ----------
+
+function settings() {
+  return {
+    source: ui.source.value,
+    resolution: Number(ui.resolution.value),
+    fps: Number(ui.fps.value),
+    bitrate: Number(ui.bitrate.value) * 1e6,
+    mode: ui.mode.value,
+    codec: ui.codec.value,
+    audio: ui.audio.checked,
+  };
+}
+
+function loadSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+    for (const [k, v] of Object.entries(s)) {
+      const el = ui[k];
+      if (!el) continue;
+      if (el.type === 'checkbox') el.checked = !!v;
+      else el.value = v;
+    }
+  } catch { /* ignore */ }
+  ui.bitrateOut.textContent = ui.bitrate.value + ' Mbps';
+}
+
+function saveSettings() {
+  const s = {};
+  for (const k of ['source', 'resolution', 'fps', 'bitrate', 'mode', 'codec', 'audio']) {
+    s[k] = ui[k].type === 'checkbox' ? ui[k].checked : ui[k].value;
+  }
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+}
+
+function degradation(mode) {
+  return mode === 'motion' ? 'maintain-framerate' : mode === 'detail' ? 'maintain-resolution' : 'balanced';
+}
+
+function scaleFor(track, targetHeight) {
+  const h = track?.getSettings().height;
+  if (!targetHeight || !h || h <= targetHeight) return 1;
+  return h / targetHeight;
+}
+
+// ---------- capture ----------
+
+async function capture(s) {
+  if (s.source === 'test') {
+    state.testPattern = makeTestPattern(s.fps);
+    return state.testPattern.stream;
+  }
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    throw new Error(
+      secureBroadcastUrl
+        ? `Screen capture needs HTTPS. Open ${secureBroadcastUrl} instead.`
+        : 'Screen capture needs HTTPS or localhost, and HTTPS is off on this server. Run the server on this PC, or enable HTTPS on it.',
+    );
+  }
+  return navigator.mediaDevices.getDisplayMedia({
+    video: { frameRate: { ideal: s.fps, max: s.fps }, cursor: 'always' },
+    audio: s.audio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false,
+    // Chrome/Edge hints; other browsers ignore them.
+    systemAudio: s.audio ? 'include' : 'exclude',
+    selfBrowserSurface: 'exclude',
+    surfaceSwitching: 'include',
+    monitorTypeSurfaces: 'include',
+  });
+}
+
+/** Moving test card with a millisecond clock, so you can eyeball latency on a viewer. */
+function makeTestPattern(fps) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1920;
+  canvas.height = 1080;
+  const ctx = canvas.getContext('2d');
+  const bars = ['#c0c0c0', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+  let frame = 0;
+  let raf = 0;
+
+  function draw() {
+    const { width: w, height: h } = canvas;
+    const bw = w / bars.length;
+    bars.forEach((c, i) => {
+      ctx.fillStyle = c;
+      ctx.fillRect(i * bw, 0, bw + 1, h * 0.62);
+    });
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, h * 0.62, w, h * 0.38);
+
+    const x = (frame * 12) % w;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(x, h * 0.62, 24, h * 0.38);
+
+    const now = new Date();
+    const clock = now.toLocaleTimeString([], { hour12: false }) + '.' + String(now.getMilliseconds()).padStart(3, '0');
+    ctx.font = '600 120px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(w / 2 - 460, h * 0.81 - 85, 920, 170);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(clock, w / 2, h * 0.81);
+    ctx.font = '500 36px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText(`TEST PATTERN · frame ${frame}`, w / 2, h * 0.31);
+    frame++;
+    raf = requestAnimationFrame(draw);
+  }
+  draw();
+  const stream = canvas.captureStream(fps);
+  return {
+    stream,
+    stop() {
+      cancelAnimationFrame(raf);
+      stream.getTracks().forEach((t) => t.stop());
+    },
+  };
+}
+
+// ---------- start / stop ----------
+
+async function start() {
+  const s = settings();
+  saveSettings();
+  const key = ui.streamKey.value.trim();
+  if (!IS_LOCAL) {
+    if (!key) {
+      setHint('Enter the stream key first.', true);
+      ui.streamKey.focus();
+      return;
+    }
+    localStorage.setItem(STREAM_KEY_KEY, key);
+  }
+  ui.start.disabled = true;
+  setHint('');
+
+  let stream;
+  try {
+    stream = await capture(s);
+  } catch (err) {
+    ui.start.disabled = false;
+    if (err.name !== 'NotAllowedError') setHint(err.message || String(err), true);
+    return;
+  }
+
+  state.stream = stream;
+  const video = stream.getVideoTracks()[0];
+  video.contentHint = s.mode === 'detail' ? 'detail' : 'motion';
+  video.addEventListener('ended', stop);
+
+  if (s.audio && s.source === 'screen' && !stream.getAudioTracks().length) {
+    setHint('No audio was shared. To include game sound, share the entire screen and tick “Share system audio”.');
+  }
+
+  ui.preview.srcObject = stream;
+  ui.previewEmpty.hidden = true;
+  ui.start.hidden = true;
+  ui.start.disabled = false;
+  ui.stop.hidden = false;
+  for (const el of [ui.source, ui.codec, ui.audio, ui.streamKey]) el.disabled = true;
+
+  state.signaling = connectSignaling('broadcaster', {
+    hello() {
+      closeAllPeers();
+      setStatus('live');
+    },
+    rejected({ reason }) {
+      stop();
+      setHint(reason, true);
+    },
+    kicked({ reason }) {
+      stop();
+      setHint(reason, true);
+    },
+    disconnected() {
+      if (state.stream) setStatus('reconnecting');
+    },
+    viewers({ count }) {
+      ui.viewerCount.textContent = count;
+    },
+    'viewer-joined'({ id, ip }) {
+      createPeer(id, ip).catch((err) => console.error('offer failed', err));
+    },
+    'viewer-left'({ id }) {
+      closePeer(id);
+      renderRows();
+    },
+    signal: onSignal,
+  }, IS_LOCAL ? {} : { key });
+
+  state.statsTimer = setInterval(collectStats, 1000);
+}
+
+function stop() {
+  clearInterval(state.statsTimer);
+  state.statsTimer = null;
+  state.signaling?.close();
+  state.signaling = null;
+  closeAllPeers();
+  state.stream?.getTracks().forEach((t) => t.stop());
+  state.stream = null;
+  state.testPattern?.stop();
+  state.testPattern = null;
+
+  ui.preview.srcObject = null;
+  ui.previewEmpty.hidden = false;
+  ui.start.hidden = false;
+  ui.start.disabled = false;
+  ui.stop.hidden = true;
+  ui.viewerCount.textContent = '0';
+  for (const el of [ui.source, ui.codec, ui.audio, ui.streamKey]) el.disabled = false;
+  setStatus('offline');
+  renderRows();
+}
+
+// ---------- peers ----------
+
+async function createPeer(id, ip) {
+  if (!state.stream) return;
+  closePeer(id);
+  const s = settings();
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  const peer = { id, ip, pc, videoSender: null, pending: [], stats: {}, prev: null };
+  state.peers.set(id, peer);
+
+  const video = state.stream.getVideoTracks()[0];
+  const vt = pc.addTransceiver(video, {
+    direction: 'sendonly',
+    streams: [state.stream],
+    sendEncodings: [{
+      maxBitrate: s.bitrate,
+      maxFramerate: s.fps,
+      scaleResolutionDownBy: scaleFor(video, s.resolution),
+      priority: 'high',
+      networkPriority: 'high',
+    }],
+  });
+  preferCodec(vt, s.codec);
+  peer.videoSender = vt.sender;
+
+  for (const track of state.stream.getAudioTracks()) {
+    pc.addTransceiver(track, { direction: 'sendonly', streams: [state.stream] });
+  }
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate) state.signaling?.post(id, 'candidate', e.candidate.toJSON());
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') applyEncoding(peer);
+    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      // The viewer notices too and asks for a fresh offer.
+      if (state.peers.get(id) === peer) closePeer(id);
+    }
+    renderRows();
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  state.signaling?.post(id, 'offer', pc.localDescription.toJSON());
+  renderRows();
+}
+
+async function onSignal({ from, type, data }) {
+  const peer = state.peers.get(from);
+  if (!peer) return;
+  try {
+    if (type === 'answer') {
+      const startKbps = Math.min(settings().bitrate, 8e6) / 1000;
+      const sdp = lanStartBitrate(stereoOpus(data.sdp), startKbps);
+      await peer.pc.setRemoteDescription({ type: 'answer', sdp });
+      for (const c of peer.pending.splice(0)) await peer.pc.addIceCandidate(c).catch(() => {});
+    } else if (type === 'candidate' && data) {
+      if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(data).catch(() => {});
+      else peer.pending.push(data);
+    }
+  } catch (err) {
+    console.error('signal error', err);
+  }
+}
+
+function closePeer(id) {
+  const peer = state.peers.get(id);
+  if (!peer) return;
+  state.peers.delete(id);
+  peer.pc.onconnectionstatechange = null;
+  peer.pc.close();
+}
+
+function closeAllPeers() {
+  for (const id of [...state.peers.keys()]) closePeer(id);
+  renderRows();
+}
+
+async function applyEncoding(peer) {
+  const sender = peer.videoSender;
+  if (!sender || peer.pc.signalingState === 'closed') return;
+  const s = settings();
+  const params = sender.getParameters();
+  if (!params.encodings?.length) params.encodings = [{}];
+  const enc = params.encodings[0];
+  enc.maxBitrate = s.bitrate;
+  enc.maxFramerate = s.fps;
+  enc.scaleResolutionDownBy = scaleFor(sender.track, s.resolution);
+  params.degradationPreference = degradation(s.mode);
+  try {
+    await sender.setParameters(params);
+  } catch {
+    delete params.degradationPreference;
+    await sender.setParameters(params).catch((err) => console.warn('setParameters failed', err));
+  }
+}
+
+async function applyLiveSettings() {
+  saveSettings();
+  if (!state.stream) return;
+  const s = settings();
+  const video = state.stream.getVideoTracks()[0];
+  video.contentHint = s.mode === 'detail' ? 'detail' : 'motion';
+  if (!state.testPattern) {
+    await video.applyConstraints({ frameRate: { ideal: s.fps, max: s.fps } }).catch(() => {});
+  }
+  for (const peer of state.peers.values()) applyEncoding(peer);
+}
+
+// ---------- stats ----------
+
+async function collectStats() {
+  for (const peer of state.peers.values()) {
+    if (peer.pc.connectionState !== 'connected') continue;
+    const report = await peer.videoSender.getStats().catch(() => null);
+    if (!report) continue;
+    let out;
+    const codecs = {};
+    report.forEach((r) => {
+      if (r.type === 'outbound-rtp' && r.kind === 'video') out = r;
+      if (r.type === 'codec') codecs[r.id] = r.mimeType;
+    });
+    if (!out) continue;
+    const prev = peer.prev;
+    const bps = prev ? ((out.bytesSent - prev.bytesSent) * 8 * 1000) / (out.timestamp - prev.timestamp) : 0;
+    peer.prev = { bytesSent: out.bytesSent, timestamp: out.timestamp };
+    peer.stats = {
+      bps,
+      fps: out.framesPerSecond,
+      res: out.frameWidth ? `${out.frameWidth}×${out.frameHeight}` : '—',
+      encoder: [codecs[out.codecId]?.replace('video/', ''), out.encoderImplementation].filter(Boolean).join(' · '),
+      limit: out.qualityLimitationReason && out.qualityLimitationReason !== 'none' ? out.qualityLimitationReason : '',
+    };
+  }
+  renderRows();
+}
+
+function renderRows() {
+  if (!state.peers.size) {
+    ui.rows.innerHTML = '<tr class="empty"><td colspan="7">No one is watching yet.</td></tr>';
+    return;
+  }
+  ui.rows.replaceChildren(
+    ...[...state.peers.values()].map((p) => {
+      const tr = document.createElement('tr');
+      const st = p.pc.connectionState;
+      const cells = [
+        p.ip,
+        st,
+        formatBitrate(p.stats.bps),
+        p.stats.res || '—',
+        p.stats.fps ?? '—',
+        p.stats.encoder || '—',
+        p.stats.limit || '—',
+      ];
+      for (const [i, text] of cells.entries()) {
+        const td = document.createElement('td');
+        td.textContent = text;
+        if (i === 1) td.className = 'state state-' + st;
+        if (i === 6 && p.stats.limit) td.className = 'warn';
+        tr.append(td);
+      }
+      return tr;
+    }),
+  );
+}
+
+// ---------- ui ----------
+
+function setStatus(kind) {
+  const text = { live: 'Live', offline: 'Offline', reconnecting: 'Reconnecting to server…' }[kind];
+  ui.status.textContent = text;
+  ui.status.dataset.kind = kind;
+  ui.liveDot.dataset.kind = kind;
+}
+
+function setHint(text, isError = false) {
+  ui.hint.textContent = text;
+  ui.hint.classList.toggle('error', isError);
+}
+
+async function loadServerInfo() {
+  let st = {};
+  try {
+    st = await (await fetch('/api/status')).json();
+  } catch { /* keep defaults */ }
+
+  const urls = st.urls || [];
+  ui.watchUrl.textContent = urls[0] || location.origin;
+  if (urls.length > 1) ui.watchUrl.title = 'Also: ' + urls.slice(1).join(', ');
+  if (st.httpsPort) secureBroadcastUrl = `https://${location.hostname}:${st.httpsPort}/broadcast`;
+
+  if (IS_LOCAL) return;
+  ui.keyField.hidden = false;
+  ui.streamKey.value = localStorage.getItem(STREAM_KEY_KEY) || '';
+
+  if (st.remoteBroadcast === 'off') {
+    setHint('This server does not accept broadcasts from other PCs. Set STREAM_KEY on the server and restart it.', true);
+  } else if (!window.isSecureContext) {
+    if (secureBroadcastUrl) {
+      ui.hint.innerHTML = '';
+      ui.hint.classList.add('error');
+      const a = document.createElement('a');
+      a.href = secureBroadcastUrl;
+      a.textContent = secureBroadcastUrl;
+      ui.hint.append('Screen capture needs HTTPS. Open ', a, ' (accept the certificate warning once). The test pattern works here.');
+    } else {
+      setHint('Screen capture needs HTTPS, and HTTPS is off on this server. Only the test pattern works here.', true);
+    }
+  }
+}
+
+ui.copyUrl.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(ui.watchUrl.textContent);
+    ui.copyUrl.textContent = 'Copied';
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(ui.watchUrl);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    ui.copyUrl.textContent = 'Press Ctrl+C';
+  }
+  setTimeout(() => (ui.copyUrl.textContent = 'Copy'), 1500);
+});
+
+ui.bitrate.addEventListener('input', () => (ui.bitrateOut.textContent = ui.bitrate.value + ' Mbps'));
+for (const el of document.querySelectorAll('[data-live]')) el.addEventListener('change', applyLiveSettings);
+for (const el of [ui.source, ui.codec, ui.audio]) el.addEventListener('change', saveSettings);
+ui.start.addEventListener('click', start);
+ui.stop.addEventListener('click', stop);
+
+loadSettings();
+setStatus('offline');
+loadServerInfo();
+
+// For debugging from the browser console.
+window.lanStream = state;

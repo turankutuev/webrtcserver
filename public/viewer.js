@@ -1,0 +1,247 @@
+import { $, connectSignaling, formatBitrate } from './common.js';
+
+const ui = {
+  player: $('#player'),
+  video: $('#video'),
+  overlay: $('#overlay'),
+  overlayText: $('#overlayText'),
+  spinner: $('#spinner'),
+  stats: $('#stats'),
+  controls: $('#controls'),
+  live: $('#liveBadge'),
+  viewerCount: $('#viewerCount'),
+  unmute: $('#unmuteBtn'),
+  volume: $('#volume'),
+  statsBtn: $('#statsBtn'),
+  fsBtn: $('#fsBtn'),
+};
+
+const state = {
+  signaling: null,
+  pc: null,
+  broadcasterId: null,
+  pending: [],
+  live: false,
+  retryTimer: null,
+  prevStats: null,
+};
+
+// ---------- signaling ----------
+
+state.signaling = connectSignaling('viewer', {
+  hello() {
+    resetPeer();
+    showOverlay('Waiting for the stream…');
+  },
+  live() {
+    state.live = true;
+    setBadge('connecting');
+    showOverlay('Connecting to stream…');
+  },
+  offline() {
+    state.live = false;
+    resetPeer();
+    setBadge('offline');
+    showOverlay('The stream is offline. This page will start playing as soon as it goes live.', false);
+  },
+  viewers({ count }) {
+    ui.viewerCount.textContent = count === 1 ? '1 viewer' : `${count} viewers`;
+  },
+  disconnected() {
+    resetPeer();
+    setBadge('offline');
+    showOverlay('Lost connection to the server. Retrying…');
+  },
+  signal: onSignal,
+});
+
+async function onSignal({ from, type, data }) {
+  try {
+    if (type === 'offer') {
+      resetPeer();
+      state.broadcasterId = from;
+      const pc = createPeer();
+      await pc.setRemoteDescription(data);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      state.signaling.post(from, 'answer', pc.localDescription.toJSON());
+      for (const c of state.pending.splice(0)) await pc.addIceCandidate(c).catch(() => {});
+    } else if (type === 'candidate' && data) {
+      if (state.pc?.remoteDescription) await state.pc.addIceCandidate(data).catch(() => {});
+      else state.pending.push(data);
+    }
+  } catch (err) {
+    console.error('signal error', err);
+    scheduleRejoin();
+  }
+}
+
+function createPeer() {
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  state.pc = pc;
+
+  pc.ontrack = (e) => {
+    // Ask for the smallest possible playout buffer: this is a live game, not a movie.
+    try {
+      if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
+      else if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
+    } catch { /* not supported */ }
+
+    const stream = e.streams[0] || new MediaStream([e.track]);
+    if (ui.video.srcObject !== stream) ui.video.srcObject = stream;
+    if (e.track.kind === 'audio') updateAudioUi(true);
+    play();
+  };
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate && state.broadcasterId) {
+      state.signaling.post(state.broadcasterId, 'candidate', e.candidate.toJSON());
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (state.pc !== pc) return;
+    const st = pc.connectionState;
+    if (st === 'connected') {
+      setBadge('live');
+      hideOverlay();
+    } else if (st === 'disconnected') {
+      setBadge('connecting');
+      showOverlay('Connection interrupted…');
+    } else if (st === 'failed') {
+      showOverlay('Could not connect. Retrying…');
+      scheduleRejoin();
+    }
+  };
+  return pc;
+}
+
+function resetPeer() {
+  clearTimeout(state.retryTimer);
+  state.pending = [];
+  state.prevStats = null;
+  if (state.pc) {
+    state.pc.onconnectionstatechange = null;
+    state.pc.close();
+    state.pc = null;
+  }
+  ui.video.srcObject = null;
+  updateAudioUi(false);
+}
+
+function scheduleRejoin() {
+  clearTimeout(state.retryTimer);
+  state.retryTimer = setTimeout(() => {
+    if (state.live) state.signaling.post(null, 'rejoin', null);
+  }, 2000);
+}
+
+// ---------- playback ----------
+
+async function play() {
+  try {
+    await ui.video.play();
+  } catch {
+    // Autoplay blocked even when muted (rare). Wait for a click.
+    showOverlay('Click to start watching', false);
+    ui.overlay.addEventListener('click', () => { hideOverlay(); play(); }, { once: true });
+  }
+}
+
+function updateAudioUi(hasAudio) {
+  ui.unmute.hidden = !hasAudio || !ui.video.muted;
+  ui.volume.hidden = !hasAudio || ui.video.muted;
+}
+
+ui.unmute.addEventListener('click', () => {
+  ui.video.muted = false;
+  ui.video.volume = Number(ui.volume.value);
+  updateAudioUi(true);
+  play();
+});
+
+ui.volume.addEventListener('input', () => {
+  ui.video.volume = Number(ui.volume.value);
+});
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else ui.player.requestFullscreen?.().catch(() => ui.video.webkitEnterFullscreen?.());
+}
+
+ui.fsBtn.addEventListener('click', toggleFullscreen);
+ui.video.addEventListener('dblclick', toggleFullscreen);
+ui.statsBtn.addEventListener('click', () => (ui.stats.hidden = !ui.stats.hidden));
+
+document.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === 'f' || e.key === 'F') toggleFullscreen();
+  if (e.key === 's' || e.key === 'S') ui.stats.hidden = !ui.stats.hidden;
+  if (e.key === 'm' || e.key === 'M') {
+    ui.video.muted = !ui.video.muted;
+    updateAudioUi(!!ui.video.srcObject?.getAudioTracks().length);
+  }
+});
+
+// Hide controls and cursor when the mouse is idle.
+let idleTimer = 0;
+function wake() {
+  ui.player.classList.remove('idle');
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => ui.player.classList.add('idle'), 2500);
+}
+for (const ev of ['mousemove', 'mousedown', 'touchstart', 'keydown']) document.addEventListener(ev, wake, { passive: true });
+wake();
+
+// ---------- overlay / badge ----------
+
+function showOverlay(text, spinning = true) {
+  ui.overlayText.textContent = text;
+  ui.spinner.hidden = !spinning;
+  ui.overlay.hidden = false;
+}
+
+function hideOverlay() {
+  ui.overlay.hidden = true;
+}
+
+function setBadge(kind) {
+  ui.live.dataset.kind = kind;
+  ui.live.textContent = { live: 'LIVE', connecting: 'CONNECTING', offline: 'OFFLINE' }[kind];
+}
+
+// ---------- stats ----------
+
+setInterval(async () => {
+  if (ui.stats.hidden || !state.pc || state.pc.connectionState !== 'connected') return;
+  const report = await state.pc.getStats().catch(() => null);
+  if (!report) return;
+  let v, pair;
+  const codecs = {};
+  report.forEach((r) => {
+    if (r.type === 'inbound-rtp' && r.kind === 'video') v = r;
+    if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r;
+    if (r.type === 'codec') codecs[r.id] = r.mimeType;
+  });
+  if (!v) return;
+  const prev = state.prevStats;
+  const bps = prev ? ((v.bytesReceived - prev.bytesReceived) * 8 * 1000) / (v.timestamp - prev.timestamp) : 0;
+  const lost = prev ? v.packetsLost - prev.packetsLost : 0;
+  state.prevStats = { bytesReceived: v.bytesReceived, packetsLost: v.packetsLost, timestamp: v.timestamp };
+  const buffer = v.jitterBufferEmittedCount ? (v.jitterBufferDelay / v.jitterBufferEmittedCount) * 1000 : NaN;
+  const rtt = pair?.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : NaN;
+
+  ui.stats.textContent = [
+    `resolution  ${v.frameWidth || '?'}×${v.frameHeight || '?'}`,
+    `fps         ${v.framesPerSecond ?? '?'}`,
+    `bitrate     ${formatBitrate(bps)}`,
+    `codec       ${(codecs[v.codecId] || '?').replace('video/', '')}${v.decoderImplementation ? ' · ' + v.decoderImplementation : ''}`,
+    `buffer      ${Number.isFinite(buffer) ? buffer.toFixed(0) + ' ms' : '?'}`,
+    `network rtt ${Number.isFinite(rtt) ? rtt.toFixed(1) + ' ms' : '?'}`,
+    `lost / s    ${lost}`,
+    `dropped     ${v.framesDropped ?? 0} frames total`,
+  ].join('\n');
+}, 1000);
+
+// For debugging from the browser console.
+window.lanStream = state;

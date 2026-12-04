@@ -1,0 +1,9 @@
+.git
+.env
+data
+node_modules
+*.md
+start.bat
+start.sh
+compose.yaml
+Dockerfile
