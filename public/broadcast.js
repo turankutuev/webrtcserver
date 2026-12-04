@@ -285,6 +285,9 @@ function inputHelp(err) {
   }
 }
 
+// Inputs that carry what the PC plays (not microphones).
+const LOOPBACK = /stereo mix|what u hear|cable output|vb-audio|voicemeeter|loopback/i;
+
 async function listAudioInputs(ask) {
   let probeError = null;
   if (ask) {
@@ -297,7 +300,7 @@ async function listAudioInputs(ask) {
     }
   }
   try {
-    const preferred = /stereo mix|what u hear|cable output|vb-audio|voicemeeter|loopback/i;
+    const preferred = LOOPBACK;
     const all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
     const devices = all
       .filter((d) => d.label && !['default', 'communications'].includes(d.deviceId))
@@ -317,10 +320,15 @@ async function listAudioInputs(ask) {
       }
     }
     updateMixUi();
-    if (!ask) return;
+    const names = devices.map((d) => d.label).join(' | ');
+    if (!ask) {
+      report('broadcaster', `page opened: ${browserSummary()}; sound=${ui.audioSource.selectedOptions[0]?.text}; ` +
+        (devices.length ? `audio inputs: ${names}` : `${all.length} audio input(s), names hidden until “Show audio inputs” is pressed`));
+      return;
+    }
 
     report('broadcaster', `list audio inputs: ${browserSummary()}; permission check ${probeError ? 'FAILED ' + describeError(probeError) : 'ok'}; ` +
-      `${all.length} input(s) seen, ${devices.length} with names: ${devices.map((d) => d.label).join(' | ') || 'none'}`);
+      `${all.length} input(s) seen, ${devices.length} with names: ${names || 'none'}`);
     if (probeError && !devices.length) {
       setHint(`Could not list audio inputs (${describeError(probeError)}). ${inputHelp(probeError)}`, true);
     } else if (devices.length) {
@@ -419,9 +427,21 @@ async function start() {
     ui.start.disabled = false;
     report('broadcaster', `capture failed: ${describeError(err)}`);
     if (err.systemSoundFailed) {
-      ui.audioSource.value = 'none'; // for this visit only; not saved
-      state.autoNoSound = true;
-      setHint(systemSoundHelp(err), true);
+      // Prefer a cable / Stereo Mix if this PC has one: it doesn't depend on Windows' loopback.
+      const loop = [...ui.audioInputs.children].find((o) => LOOPBACK.test(o.text));
+      if (loop) {
+        ui.audioSource.value = loop.value;
+        state.autoNoSound = false;
+        saveSettings();
+        report('broadcaster', `system sound failed; Sound switched to "${loop.text}"`);
+        setHint(`System sound can't be captured on this PC (${describeError(err)}), so Sound is now set to ` +
+          `“${loop.text}”. Press Start streaming again. Game sound reaches it when the game's output device ` +
+          '(or the Windows default output) is the matching cable input, such as CABLE Input.', true);
+      } else {
+        ui.audioSource.value = 'none'; // for this visit only; not saved
+        state.autoNoSound = true;
+        setHint(systemSoundHelp(err), true);
+      }
       return;
     }
     if (err.name !== 'NotAllowedError') setHint(err.message || String(err), true);

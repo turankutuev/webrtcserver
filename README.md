@@ -175,6 +175,10 @@ If system sound still fails, use an audio input instead:
    right-click *Stereo Mix* › *Enable*. (Not every sound card has it; a free virtual cable such as
    VB-CABLE works everywhere: set the cable as the Windows output and pick *CABLE Output* here.)
 2. On the broadcast page press **Show audio inputs…**, allow the microphone prompt, and choose it under **Sound**.
+   (If system sound fails while such an input exists, the page switches Sound to it by itself.)
+3. With VB-CABLE you can send only the game into the stream: Windows Settings › Sound › *Volume mixer*
+   (Windows 10: *App volume and device preferences*) › the game › Output = *CABLE Input*. To keep hearing it,
+   open `mmsys.cpl` › Recording › *CABLE Output* › Listen › *Listen to this device* through your headphones.
 
 **Still no sound? Check the log.** Both pages report what happens to the sound:
 `docker compose logs --tail 50` shows lines like `sound sent … bytes, input level 0.000 (SILENT…)`
