@@ -250,9 +250,9 @@ function describeCapture(stream) {
 function systemSoundHelp(err) {
   return (
     `System sound could not be captured (${describeError(err)}). Sound is now set to “No sound”: press ` +
-    'Start streaming again to stream without sound. For sound: check that this PC has a working sound output ' +
-    '(Windows Sound settings › Output; speakers or headphones connected), or pick an audio input such as ' +
-    'Stereo Mix or VB-CABLE under Sound (press “Show audio inputs…” first).'
+    'Start streaming again to stream without sound. To fix it: ' + (inputHelp(err) || '') +
+    ' If that is already on: in the output device’s properties set the format to 2 channel, 16 bit, 48000 Hz and ' +
+    'turn off spatial sound and exclusive mode.'
   );
 }
 
@@ -265,16 +265,42 @@ function audioHelp(err) {
   );
 }
 
+/** What to do about a failed audio capture, by error type (Windows wording). */
+function inputHelp(err) {
+  switch (err?.name) {
+    case 'NotReadableError':
+    case 'AbortError':
+      return 'Windows is blocking audio recording for Chrome. Open Windows Settings › Privacy & security › Microphone ' +
+        'and turn on “Microphone access”, “Let apps access your microphone” and “Let desktop apps access your ' +
+        'microphone”. Then restart Chrome (type chrome://restart in the address bar) and try again.';
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return 'Chrome blocked the microphone for this page. Click the icon left of the address bar › Site settings › ' +
+        'Microphone › Allow, then reload the page.';
+    case 'NotFoundError':
+      return 'Windows reports no recording devices. Plug in the microphone, or enable it in Control Panel › Sound › ' +
+        'Recording (right-click › Show disabled devices › Enable).';
+    default:
+      return '';
+  }
+}
+
 async function listAudioInputs(ask) {
-  try {
-    if (ask) {
-      // Device names are only visible after the microphone permission is granted.
+  let probeError = null;
+  if (ask) {
+    // Device names are only visible after the microphone permission is granted.
+    try {
       const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
       probe.getTracks().forEach((t) => t.stop());
+    } catch (err) {
+      probeError = err; // keep going: the permission may be granted even if the default device failed
     }
+  }
+  try {
     const preferred = /stereo mix|what u hear|cable output|vb-audio|voicemeeter|loopback/i;
-    const devices = (await navigator.mediaDevices.enumerateDevices())
-      .filter((d) => d.kind === 'audioinput' && d.label && !['default', 'communications'].includes(d.deviceId))
+    const all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
+    const devices = all
+      .filter((d) => d.label && !['default', 'communications'].includes(d.deviceId))
       .sort((a, b) => Number(preferred.test(b.label)) - Number(preferred.test(a.label)));
     ui.audioInputs.replaceChildren(...devices.map((d) => new Option(d.label, 'dev:' + d.deviceId)));
     ui.audioInputs.hidden = !devices.length;
@@ -291,16 +317,25 @@ async function listAudioInputs(ask) {
       }
     }
     updateMixUi();
-    if (ask) {
-      if (devices.length) {
-        setHint(`Found ${devices.length} audio input(s). Pick game sound under Sound, and your microphone under Microphone.`);
-        ui.audioSource.focus();
-      } else {
-        setHint('No audio inputs found. Enable Stereo Mix (Control Panel › Sound › Recording › right-click › Show disabled devices) or install a virtual cable.', true);
-      }
+    if (!ask) return;
+
+    report('broadcaster', `list audio inputs: ${browserSummary()}; permission check ${probeError ? 'FAILED ' + describeError(probeError) : 'ok'}; ` +
+      `${all.length} input(s) seen, ${devices.length} with names: ${devices.map((d) => d.label).join(' | ') || 'none'}`);
+    if (probeError && !devices.length) {
+      setHint(`Could not list audio inputs (${describeError(probeError)}). ${inputHelp(probeError)}`, true);
+    } else if (devices.length) {
+      setHint(`Found ${devices.length} audio input(s). Pick game sound under Sound, and your microphone under Microphone.` +
+        (probeError ? ` (Note: the default input failed: ${describeError(probeError)}. ${inputHelp(probeError)})` : ''), !!probeError);
+      ui.micSource.focus();
+    } else {
+      setHint('No audio inputs found. Plug in the microphone, enable Stereo Mix (Control Panel › Sound › Recording › ' +
+        'right-click › Show disabled devices), or install a virtual cable.', true);
     }
   } catch (err) {
-    if (ask) setHint('Could not list audio inputs: ' + describeError(err), true);
+    if (ask) {
+      report('broadcaster', `list audio inputs failed: ${describeError(err)}`);
+      setHint('Could not list audio inputs: ' + describeError(err), true);
+    }
   }
 }
 
@@ -401,7 +436,7 @@ async function start() {
   report('broadcaster', 'captured: ' + describeCapture(stream));
 
   if (state.micError) {
-    setHint(`Microphone not added (${describeError(state.micError)}). Streaming without it.`, true);
+    setHint(`Microphone not added (${describeError(state.micError)}). Streaming without it. ${inputHelp(state.micError)}`, true);
   } else if (state.audioError) {
     setHint(audioHelp(state.audioError), true);
   } else if (state.autoNoSound && s.audio === 'none') {
