@@ -229,3 +229,30 @@ body.viewer { overflow: hidden; }
   color: #d6dae0;
   pointer-events: none;
 }
+
+/* sound controls */
+.sound { display: flex; align-items: center; gap: 4px; }
+.sound .icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 32px;
+  padding: 5px 8px;
+  line-height: 1;
+}
+.sound svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.sound .speaker { fill: currentColor; }
+#muteBtn .cross { display: none; }
+#muteBtn[aria-pressed="true"] .cross { display: inline; }
+#muteBtn[aria-pressed="true"] .waves { display: none; }
+#muteBtn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.sound output { width: 46px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.no-sound { font-size: 13px; }
+#viewerCount { white-space: nowrap; }
+@media (max-width: 600px) {
+  .sound #volDown, .sound #volUp, .sound output { display: none; }
+  .controls { gap: 6px; padding: 8px 10px; }
+  .controls input[type="range"] { width: 72px; }
+  #viewerCount, #statsBtn { display: none; }
+}

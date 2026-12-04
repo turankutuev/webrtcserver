@@ -10,8 +10,14 @@ const ui = {
   controls: $('#controls'),
   live: $('#liveBadge'),
   viewerCount: $('#viewerCount'),
-  unmute: $('#unmuteBtn'),
+  sound: $('#sound'),
+  mute: $('#muteBtn'),
+  muteLabel: $('#muteLabel'),
   volume: $('#volume'),
+  volDown: $('#volDown'),
+  volUp: $('#volUp'),
+  volOut: $('#volOut'),
+  noSound: $('#noSound'),
   statsBtn: $('#statsBtn'),
   fsBtn: $('#fsBtn'),
 };
@@ -26,6 +32,13 @@ const state = {
   reportTimer: null,
   prevStats: null,
 };
+
+// Sound choices are remembered between visits.
+const prefs = {
+  volume: clampVolume(Number(localStorage.getItem('lanStream.volume') ?? 1)),
+  muted: localStorage.getItem('lanStream.muted') !== '0',
+};
+ui.video.volume = prefs.volume;
 
 // ---------- signaling ----------
 
@@ -90,7 +103,6 @@ function createPeer() {
 
     const stream = e.streams[0] || new MediaStream([e.track]);
     if (ui.video.srcObject !== stream) ui.video.srcObject = stream;
-    if (e.track.kind === 'audio') updateAudioUi(true);
     play();
   };
 
@@ -129,7 +141,7 @@ function resetPeer() {
     state.pc = null;
   }
   ui.video.srcObject = null;
-  updateAudioUi(false);
+  updateAudioUi();
 }
 
 function scheduleRejoin() {
@@ -142,28 +154,85 @@ function scheduleRejoin() {
 // ---------- playback ----------
 
 async function play() {
+  // Start with sound if this viewer had it on last time. Browsers may refuse sound
+  // before the first click on the page; then play muted and show Unmute.
+  ui.video.muted = !(hasAudio() && !prefs.muted);
   try {
     await ui.video.play();
   } catch (err) {
+    if (err.name === 'AbortError') return; // a newer stream replaced this one
+    if (err.name === 'NotAllowedError' && !ui.video.muted) {
+      ui.video.muted = true;
+      try {
+        await ui.video.play();
+        updateAudioUi();
+        return;
+      } catch (err2) {
+        err = err2;
+      }
+    }
     report('viewer', `play() failed: ${describeError(err)}`);
     // Autoplay blocked even when muted (rare). Wait for a click.
     showOverlay('Click to start watching', false);
     ui.overlay.addEventListener('click', () => { hideOverlay(); play(); }, { once: true });
   }
+  updateAudioUi();
 }
 
-function updateAudioUi(hasAudio) {
-  ui.unmute.hidden = !hasAudio || !ui.video.muted;
-  ui.volume.hidden = !hasAudio || ui.video.muted;
+// ---------- sound controls ----------
+
+function hasAudio() {
+  return !!ui.video.srcObject?.getAudioTracks().length;
 }
 
-ui.unmute.addEventListener('click', () => {
-  ui.video.muted = false;
-  ui.video.volume = Number(ui.volume.value);
-  updateAudioUi(true);
-  play();
-  setTimeout(reportAudio, 3000);
-});
+function clampVolume(v) {
+  return Number.isFinite(v) ? Math.min(1, Math.max(0, Math.round(v * 100) / 100)) : 1;
+}
+
+function updateAudioUi() {
+  const has = hasAudio();
+  ui.sound.hidden = !has;
+  ui.noSound.hidden = has || !ui.video.srcObject;
+  const silent = ui.video.muted || ui.video.volume === 0;
+  ui.mute.setAttribute('aria-pressed', String(silent));
+  ui.mute.title = ui.video.muted ? 'Unmute (M)' : 'Mute (M)';
+  ui.muteLabel.hidden = !ui.video.muted;
+  const pct = Math.round(ui.video.volume * 100);
+  ui.volume.value = pct;
+  ui.volOut.textContent = ui.video.muted ? 'muted' : `${pct}%`;
+}
+
+function setMuted(muted) {
+  if (!hasAudio()) return;
+  prefs.muted = muted;
+  localStorage.setItem('lanStream.muted', muted ? '1' : '0');
+  ui.video.muted = muted;
+  if (!muted) {
+    if (ui.video.volume === 0) setVolume(0.5);
+    ui.video.play().catch(() => {});
+    setTimeout(reportAudio, 3000);
+  }
+  updateAudioUi();
+}
+
+function setVolume(v) {
+  v = clampVolume(v);
+  ui.video.volume = v;
+  prefs.volume = v;
+  localStorage.setItem('lanStream.volume', String(v));
+  if (v > 0 && ui.video.muted) setMuted(false);
+  else updateAudioUi();
+}
+
+const step = (d) => setVolume(ui.video.volume + d);
+ui.mute.addEventListener('click', () => setMuted(!ui.video.muted));
+ui.volDown.addEventListener('click', () => step(-0.1));
+ui.volUp.addEventListener('click', () => step(0.1));
+ui.volume.addEventListener('input', () => setVolume(Number(ui.volume.value) / 100));
+ui.sound.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  step(e.deltaY < 0 ? 0.05 : -0.05);
+}, { passive: false });
 
 /** Tells the server log what this viewer receives, to find where sound gets lost. */
 async function reportAudio() {
@@ -181,10 +250,6 @@ async function reportAudio() {
   report('viewer', `${browserSummary()}: playing ${tracks}; sound ${sound}; player ${player}${ui.video.paused ? ', PAUSED' : ''}`);
 }
 
-ui.volume.addEventListener('input', () => {
-  ui.video.volume = Number(ui.volume.value);
-});
-
 function toggleFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen();
   else ui.player.requestFullscreen?.().catch(() => ui.video.webkitEnterFullscreen?.());
@@ -195,13 +260,12 @@ ui.video.addEventListener('dblclick', toggleFullscreen);
 ui.statsBtn.addEventListener('click', () => (ui.stats.hidden = !ui.stats.hidden));
 
 document.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT') return;
+  if (e.target.tagName === 'INPUT' || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === 'f' || e.key === 'F') toggleFullscreen();
   if (e.key === 's' || e.key === 'S') ui.stats.hidden = !ui.stats.hidden;
-  if (e.key === 'm' || e.key === 'M') {
-    ui.video.muted = !ui.video.muted;
-    updateAudioUi(!!ui.video.srcObject?.getAudioTracks().length);
-  }
+  if (e.key === 'm' || e.key === 'M') setMuted(!ui.video.muted);
+  if (e.key === 'ArrowUp') { e.preventDefault(); step(0.1); }
+  if (e.key === 'ArrowDown') { e.preventDefault(); step(-0.1); }
 });
 
 // Hide controls and cursor when the mouse is idle.

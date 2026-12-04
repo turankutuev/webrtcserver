@@ -62,7 +62,11 @@ The page starts playing as soon as the stream goes live, and reconnects by itsel
 
 - **F** or double-click: fullscreen
 - **S**: stats (resolution, fps, bitrate, decoder, buffer, round-trip time, packet loss)
-- **M**: mute/unmute. Sound starts muted because browsers block autoplay with sound; click **Unmute**.
+- **Sound buttons** at the bottom: speaker (mute/unmute), **−** / **+**, and a volume slider
+  (the mouse wheel over them works too). The page remembers the volume and whether sound was on.
+  The first visit starts muted because browsers block autoplay with sound; click **Unmute**.
+  *No sound in this stream* means the streamer isn't sending any.
+- **M**: mute/unmute, **↑** / **↓**: volume
 
 ## Stream settings
 

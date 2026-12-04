@@ -24,8 +24,21 @@
       <span class="pill" id="liveBadge" data-kind="offline">OFFLINE</span>
       <span class="muted" id="viewerCount"></span>
       <span class="spacer"></span>
-      <button class="ghost small" id="unmuteBtn" type="button" hidden>Unmute</button>
-      <input id="volume" type="range" min="0" max="1" step="0.01" value="1" title="Volume" hidden>
+      <div class="sound" id="sound" hidden>
+        <button class="ghost small icon" id="muteBtn" type="button" aria-pressed="true" title="Unmute (M)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path class="speaker" d="M4 9h4l5-4v14l-5-4H4z"/>
+            <path class="waves" d="M16.5 9.5a3.5 3.5 0 0 1 0 5M19 7a7 7 0 0 1 0 10"/>
+            <path class="cross" d="M16 9.5l5 5M21 9.5l-5 5"/>
+          </svg>
+          <span id="muteLabel">Unmute</span>
+        </button>
+        <button class="ghost small icon" id="volDown" type="button" title="Volume down (↓)" aria-label="Volume down">−</button>
+        <input id="volume" type="range" min="0" max="100" step="1" value="100" aria-label="Volume">
+        <button class="ghost small icon" id="volUp" type="button" title="Volume up (↑)" aria-label="Volume up">+</button>
+        <output id="volOut">100%</output>
+      </div>
+      <span class="muted no-sound" id="noSound" title="The streamer isn't sending sound" hidden>No sound in this stream</span>
       <button class="ghost small" id="statsBtn" type="button" title="Stats (S)">Stats</button>
       <button class="ghost small" id="fsBtn" type="button" title="Fullscreen (F or double-click)">Fullscreen</button>
     </div>
