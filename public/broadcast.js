@@ -45,6 +45,8 @@ const state = {
   audioError: null,
   /** Saved audio input that is not listed yet (needs the microphone permission first). */
   pendingAudio: null,
+  /** True while Sound was switched to "No sound" automatically (never saved). */
+  autoNoSound: false,
 };
 
 // ---------- settings ----------
@@ -83,6 +85,7 @@ function saveSettings() {
   for (const k of ['source', 'resolution', 'fps', 'bitrate', 'mode', 'codec', 'audioSource']) {
     s[k] = ui[k].type === 'checkbox' ? ui[k].checked : ui[k].value;
   }
+  if (state.autoNoSound && s.audioSource === 'none') s.audioSource = 'system';
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
 }
 
@@ -133,14 +136,13 @@ async function captureScreen(fps, withSystemSound) {
   try {
     return await navigator.mediaDevices.getDisplayMedia(options(true));
   } catch (err) {
-    // NotAllowedError = the user cancelled the picker: don't ask again.
+    // NotAllowedError = the user cancelled the picker.
     if (err.name === 'NotAllowedError') throw err;
-    // Typically "NotReadableError: Could not start audio source": Windows would not
-    // let the browser record the sound output. Stream the picture without sound.
-    state.audioError = err;
-    report('broadcaster', `system sound capture failed (${describeError(err)}), retrying without sound`);
-    setHint('Sound could not be captured, so the stream will have no sound. Pick the screen again to continue.', true);
-    return navigator.mediaDevices.getDisplayMedia(options(false));
+    // Typically "NotReadableError: Could not start audio source": Windows would not let
+    // the browser record the sound output. Don't open a second picker by ourselves:
+    // Chrome only allows the picker right after a click. Let the user choose.
+    err.systemSoundFailed = true;
+    throw err;
   }
 }
 
@@ -175,6 +177,15 @@ function describeCapture(stream) {
     parts.push(`audio "${t.label || '?'}" ${t.readyState}${t.muted ? ' muted' : ''} ${as.sampleRate || '?'}Hz ${as.channelCount || '?'}ch`);
   }
   return parts.join('; ');
+}
+
+function systemSoundHelp(err) {
+  return (
+    `System sound could not be captured (${describeError(err)}). Sound is now set to “No sound”: press ` +
+    'Start streaming again to stream without sound. For sound: check that this PC has a working sound output ' +
+    '(Windows Sound settings › Output; speakers or headphones connected), or pick an audio input such as ' +
+    'Stereo Mix or VB-CABLE under Sound (press “Show audio inputs…” first).'
+  );
 }
 
 function audioHelp(err) {
@@ -290,6 +301,12 @@ async function start() {
   } catch (err) {
     ui.start.disabled = false;
     report('broadcaster', `capture failed: ${describeError(err)}`);
+    if (err.systemSoundFailed) {
+      ui.audioSource.value = 'none'; // for this visit only; not saved
+      state.autoNoSound = true;
+      setHint(systemSoundHelp(err), true);
+      return;
+    }
     if (err.name !== 'NotAllowedError') setHint(err.message || String(err), true);
     else if (state.audioError) setHint(audioHelp(state.audioError), true);
     return;
@@ -303,6 +320,8 @@ async function start() {
 
   if (state.audioError) {
     setHint(audioHelp(state.audioError), true);
+  } else if (state.autoNoSound && s.audio === 'none') {
+    setHint('Streaming without sound: system sound capture failed on this PC. See Sound for alternatives.', true);
   } else if (s.audio === 'system' && s.source === 'screen' && !stream.getAudioTracks().length) {
     setHint('No sound was shared. Share the Entire screen and switch on “Also share system audio” in the picker, or pick an audio input under Sound.', true);
   }
@@ -625,7 +644,11 @@ ui.copyUrl.addEventListener('click', async () => {
 
 ui.bitrate.addEventListener('input', () => (ui.bitrateOut.textContent = ui.bitrate.value + ' Mbps'));
 for (const el of document.querySelectorAll('[data-live]')) el.addEventListener('change', applyLiveSettings);
-for (const el of [ui.source, ui.codec, ui.audioSource]) el.addEventListener('change', saveSettings);
+for (const el of [ui.source, ui.codec]) el.addEventListener('change', saveSettings);
+ui.audioSource.addEventListener('change', () => {
+  state.autoNoSound = false;
+  saveSettings();
+});
 ui.findAudio.addEventListener('click', () => listAudioInputs(true));
 ui.start.addEventListener('click', start);
 ui.stop.addEventListener('click', () => stop('Stop button'));
