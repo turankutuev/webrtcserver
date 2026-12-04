@@ -37,6 +37,8 @@ const state = {
   peers: new Map(),
   statsTimer: null,
   testPattern: null,
+  /** Set when sound capture failed and we fell back to video only. */
+  audioError: null,
 };
 
 // ---------- settings ----------
@@ -98,15 +100,40 @@ async function capture(s) {
         : 'Screen capture needs HTTPS or localhost, and HTTPS is off on this server. Run the server on this PC, or enable HTTPS on it.',
     );
   }
-  return navigator.mediaDevices.getDisplayMedia({
+  const options = (withAudio) => ({
     video: { frameRate: { ideal: s.fps, max: s.fps }, cursor: 'always' },
-    audio: s.audio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false,
+    // Plain `true`: extra audio constraints make capture fail on some Windows setups.
+    audio: withAudio,
     // Chrome/Edge hints; other browsers ignore them.
-    systemAudio: s.audio ? 'include' : 'exclude',
+    systemAudio: withAudio ? 'include' : 'exclude',
     selfBrowserSurface: 'exclude',
     surfaceSwitching: 'include',
     monitorTypeSurfaces: 'include',
   });
+
+  state.audioError = null;
+  if (!s.audio) return navigator.mediaDevices.getDisplayMedia(options(false));
+  try {
+    return await navigator.mediaDevices.getDisplayMedia(options(true));
+  } catch (err) {
+    // NotAllowedError = the user cancelled the picker: don't ask again.
+    if (err.name === 'NotAllowedError') throw err;
+    // Typically "NotReadableError: Could not start audio source": Windows would not
+    // let the browser record the sound output. Stream the picture without sound.
+    console.warn('Audio capture failed, retrying without audio:', err);
+    state.audioError = err;
+    setHint('Sound could not be captured, so the stream will have no sound. Pick the screen again to continue.', true);
+    return navigator.mediaDevices.getDisplayMedia(options(false));
+  }
+}
+
+function audioHelp(err) {
+  const reason = err ? ` (${err.name}: ${err.message})` : '';
+  return (
+    `Streaming without sound${reason}. To fix: in Windows Sound settings, make sure an output device is selected ` +
+    'and working (speakers or headphones plugged in), turn off "Allow applications to take exclusive control" for it, ' +
+    'close apps that use the audio device exclusively, restart the browser, then Stop and Start again.'
+  );
 }
 
 /** Moving test card with a millisecond clock, so you can eyeball latency on a viewer. */
@@ -181,6 +208,7 @@ async function start() {
   } catch (err) {
     ui.start.disabled = false;
     if (err.name !== 'NotAllowedError') setHint(err.message || String(err), true);
+    else if (state.audioError) setHint(audioHelp(state.audioError), true);
     return;
   }
 
@@ -189,8 +217,16 @@ async function start() {
   video.contentHint = s.mode === 'detail' ? 'detail' : 'motion';
   video.addEventListener('ended', stop);
 
-  if (s.audio && s.source === 'screen' && !stream.getAudioTracks().length) {
-    setHint('No audio was shared. To include game sound, share the entire screen and tick “Share system audio”.');
+  if (state.audioError) {
+    setHint(audioHelp(state.audioError), true);
+  } else if (s.audio && s.source === 'screen' && !stream.getAudioTracks().length) {
+    setHint('No audio was shared. To include game sound, share the entire screen and switch on “Also share system audio”.');
+  }
+  for (const track of stream.getAudioTracks()) {
+    // The audio device can fail after capture started (device unplugged, driver reset).
+    track.addEventListener('ended', () => {
+      if (state.stream === stream) setHint(audioHelp(null).replace('Streaming without sound', 'Sound stopped'), true);
+    });
   }
 
   ui.preview.srcObject = stream;

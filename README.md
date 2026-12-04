@@ -157,6 +157,13 @@ run `docker compose up -d` to apply it.
 
 **“Screen capture needs HTTPS.”** Use the `https://…:8443/broadcast` link the page shows.
 
+**“Could not start audio source” / “Streaming without sound”.**
+Windows would not let the browser record the sound output. The page then streams the picture
+without sound and asks you to pick the screen once more. To get sound back: in Windows Sound
+settings select a working output device (speakers or headphones plugged in), turn off
+*Allow applications to take exclusive control* for it, close apps that hold the audio device,
+restart the browser, then Stop and Start again.
+
 **Black screen when capturing a fullscreen game.**
 Some games in exclusive fullscreen can't be captured. Switch the game to *borderless window*,
 or share the entire screen instead of the window.
