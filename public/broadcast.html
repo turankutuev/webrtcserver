@@ -112,8 +112,29 @@
           <option value="none">No sound</option>
           <optgroup label="Audio inputs" id="audioInputs" hidden></optgroup>
         </select>
-        <button class="ghost small" id="findAudio" type="button">Show audio inputs (Stereo Mix, virtual cable)…</button>
+        <button class="ghost small" id="findAudio" type="button">Show audio inputs and microphones…</button>
         <small class="muted">If system sound doesn't work, enable <b>Stereo Mix</b> in Windows or install a virtual cable, then pick it here.</small>
+      </div>
+
+      <div class="field">
+        <label for="micSource"><span>Microphone (commentary)</span></label>
+        <select id="micSource">
+          <option value="off" selected>Off</option>
+          <optgroup label="Microphones" id="micInputs" hidden></optgroup>
+        </select>
+        <small class="muted" id="micNote">Press “Show audio inputs and microphones…” to list them.</small>
+      </div>
+
+      <div class="mix" id="mixControls" hidden>
+        <label class="field">
+          <span>Game volume <output id="gameVolOut">100%</output></span>
+          <input id="gameVol" type="range" min="0" max="1.5" step="0.05" value="1">
+        </label>
+        <label class="field">
+          <span>Mic volume <output id="micVolOut">100%</output></span>
+          <input id="micVol" type="range" min="0" max="2" step="0.05" value="1">
+        </label>
+        <button class="ghost small" id="micMute" type="button" aria-pressed="false">Mute mic</button>
       </div>
 
       <div class="actions">

@@ -24,6 +24,15 @@ const ui = {
   audioSource: $('#audioSource'),
   audioInputs: $('#audioInputs'),
   findAudio: $('#findAudio'),
+  micSource: $('#micSource'),
+  micInputs: $('#micInputs'),
+  micNote: $('#micNote'),
+  mixControls: $('#mixControls'),
+  gameVol: $('#gameVol'),
+  gameVolOut: $('#gameVolOut'),
+  micVol: $('#micVol'),
+  micVolOut: $('#micVolOut'),
+  micMute: $('#micMute'),
   keyField: $('#keyField'),
   streamKey: $('#streamKey'),
 };
@@ -43,8 +52,12 @@ const state = {
   testPattern: null,
   /** Set when sound capture failed and we fell back to video only. */
   audioError: null,
-  /** Saved audio input that is not listed yet (needs the microphone permission first). */
-  pendingAudio: null,
+  /** Saved device choices not listed yet (names need the microphone permission): { audioSource, micSource } */
+  pending: {},
+  /** Game + microphone mixer: { ctx, gameGain, micGain, inputs: [tracks], micLabel } */
+  mix: null,
+  audioCtx: null,
+  micMuted: false,
   /** True while Sound was switched to "No sound" automatically (never saved). */
   autoNoSound: false,
 };
@@ -60,6 +73,7 @@ function settings() {
     mode: ui.mode.value,
     codec: ui.codec.value,
     audio: ui.audioSource.value, // 'system' | 'none' | 'dev:<deviceId>'
+    mic: ui.micSource.value, // 'off' | 'dev:<deviceId>'
   };
 }
 
@@ -69,8 +83,8 @@ function loadSettings() {
     for (const [k, v] of Object.entries(s)) {
       const el = ui[k];
       if (!el) continue;
-      if (el === ui.audioSource && ![...el.options].some((o) => o.value === v)) {
-        state.pendingAudio = v;
+      if ((el === ui.audioSource || el === ui.micSource) && ![...el.options].some((o) => o.value === v)) {
+        state.pending[k] = v;
         continue;
       }
       if (el.type === 'checkbox') el.checked = !!v;
@@ -78,11 +92,12 @@ function loadSettings() {
     }
   } catch { /* ignore */ }
   ui.bitrateOut.textContent = ui.bitrate.value + ' Mbps';
+  updateMixUi();
 }
 
 function saveSettings() {
   const s = {};
-  for (const k of ['source', 'resolution', 'fps', 'bitrate', 'mode', 'codec', 'audioSource']) {
+  for (const k of ['source', 'resolution', 'fps', 'bitrate', 'mode', 'codec', 'audioSource', 'micSource', 'gameVol', 'micVol']) {
     s[k] = ui[k].type === 'checkbox' ? ui[k].checked : ui[k].value;
   }
   if (state.autoNoSound && s.audioSource === 'none') s.audioSource = 'system';
@@ -118,7 +133,59 @@ async function capture(s) {
     stream = await captureScreen(s.fps, s.audio === 'system');
   }
   if (s.audio.startsWith('dev:')) await addInputAudio(stream, s.audio.slice(4));
+  if (s.mic !== 'off') {
+    if (s.mic === s.audio) state.micError = new Error('the microphone is the same device as Sound');
+    else await addMic(stream, s.mic.slice(4));
+  }
   return stream;
+}
+
+/** Mixes a microphone with the game sound (if any) into the stream's single audio track. */
+async function addMic(stream, deviceId) {
+  let mic;
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({
+      // A voice: let the browser clean it up.
+      audio: { deviceId: { exact: deviceId }, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (err) {
+    state.micError = err;
+    report('broadcaster', `microphone failed (${describeError(err)})`);
+    return;
+  }
+  const ctx = state.audioCtx || new AudioContext({ latencyHint: 'interactive' });
+  state.audioCtx = ctx;
+  const out = ctx.createMediaStreamDestination();
+  out.channelCount = 2;
+  const gameGain = ctx.createGain();
+  const micGain = ctx.createGain();
+  const game = stream.getAudioTracks()[0];
+  if (game) ctx.createMediaStreamSource(new MediaStream([game])).connect(gameGain).connect(out);
+  ctx.createMediaStreamSource(mic).connect(micGain).connect(out);
+
+  const micTrack = mic.getAudioTracks()[0];
+  state.mix = { ctx, gameGain, micGain, inputs: [game, micTrack].filter(Boolean), micLabel: micTrack?.label || '?' };
+  applyMixLevels();
+  if (game) stream.removeTrack(game);
+  stream.addTrack(out.stream.getAudioTracks()[0]);
+  await ctx.resume().catch(() => {});
+}
+
+function applyMixLevels() {
+  ui.gameVolOut.textContent = Math.round(ui.gameVol.value * 100) + '%';
+  ui.micVolOut.textContent = Math.round(ui.micVol.value * 100) + '%';
+  ui.micMute.setAttribute('aria-pressed', String(state.micMuted));
+  ui.micMute.textContent = state.micMuted ? 'Mic muted: click to unmute' : 'Mute mic';
+  if (!state.mix) return;
+  const now = state.mix.ctx.currentTime;
+  // Short ramps avoid clicks when moving the sliders.
+  state.mix.gameGain.gain.setTargetAtTime(Number(ui.gameVol.value), now, 0.02);
+  state.mix.micGain.gain.setTargetAtTime(state.micMuted ? 0 : Number(ui.micVol.value), now, 0.02);
+}
+
+function updateMixUi() {
+  ui.mixControls.hidden = ui.micSource.value === 'off';
+  applyMixLevels();
 }
 
 async function captureScreen(fps, withSystemSound) {
@@ -176,6 +243,7 @@ function describeCapture(stream) {
     const as = t.getSettings();
     parts.push(`audio "${t.label || '?'}" ${t.readyState}${t.muted ? ' muted' : ''} ${as.sampleRate || '?'}Hz ${as.channelCount || '?'}ch`);
   }
+  if (state.mix) parts.push(`mixed with microphone "${state.mix.micLabel}"`);
   return parts.join('; ');
 }
 
@@ -210,13 +278,22 @@ async function listAudioInputs(ask) {
       .sort((a, b) => Number(preferred.test(b.label)) - Number(preferred.test(a.label)));
     ui.audioInputs.replaceChildren(...devices.map((d) => new Option(d.label, 'dev:' + d.deviceId)));
     ui.audioInputs.hidden = !devices.length;
-    if (state.pendingAudio && [...ui.audioSource.options].some((o) => o.value === state.pendingAudio)) {
-      ui.audioSource.value = state.pendingAudio;
-      state.pendingAudio = null;
+    // Loopback devices (Stereo Mix, cables) are not microphones.
+    const mics = devices.filter((d) => !preferred.test(d.label));
+    ui.micInputs.replaceChildren(...mics.map((d) => new Option(d.label, 'dev:' + d.deviceId)));
+    ui.micInputs.hidden = !mics.length;
+    ui.micNote.hidden = mics.length > 0;
+    for (const [k, el] of [['audioSource', ui.audioSource], ['micSource', ui.micSource]]) {
+      const v = state.pending[k];
+      if (v && [...el.options].some((o) => o.value === v)) {
+        el.value = v;
+        delete state.pending[k];
+      }
     }
+    updateMixUi();
     if (ask) {
       if (devices.length) {
-        setHint(`Found ${devices.length} audio input(s). Pick one under Sound.`);
+        setHint(`Found ${devices.length} audio input(s). Pick game sound under Sound, and your microphone under Microphone.`);
         ui.audioSource.focus();
       } else {
         setHint('No audio inputs found. Enable Stereo Mix (Control Panel › Sound › Recording › right-click › Show disabled devices) or install a virtual cable.', true);
@@ -293,12 +370,17 @@ async function start() {
   ui.start.disabled = true;
   setHint('');
   const soundLabel = ui.audioSource.selectedOptions[0]?.textContent || s.audio;
-  report('broadcaster', `start: ${browserSummary()}, source=${s.source}, sound=${soundLabel}`);
+  const micLabel = ui.micSource.selectedOptions[0]?.textContent || s.mic;
+  report('broadcaster', `start: ${browserSummary()}, source=${s.source}, sound=${soundLabel}, mic=${micLabel}`);
+  state.micError = null;
+  // Create the mixer now, during the click: browsers only let audio start after a user action.
+  if (s.mic !== 'off') state.audioCtx = new AudioContext({ latencyHint: 'interactive' });
 
   let stream;
   try {
     stream = await capture(s);
   } catch (err) {
+    closeMixer();
     ui.start.disabled = false;
     report('broadcaster', `capture failed: ${describeError(err)}`);
     if (err.systemSoundFailed) {
@@ -318,14 +400,16 @@ async function start() {
   video.addEventListener('ended', () => stop('the browser ended the screen share (Stop sharing, or the shared window closed)'));
   report('broadcaster', 'captured: ' + describeCapture(stream));
 
-  if (state.audioError) {
+  if (state.micError) {
+    setHint(`Microphone not added (${describeError(state.micError)}). Streaming without it.`, true);
+  } else if (state.audioError) {
     setHint(audioHelp(state.audioError), true);
   } else if (state.autoNoSound && s.audio === 'none') {
     setHint('Streaming without sound: system sound capture failed on this PC. See Sound for alternatives.', true);
   } else if (s.audio === 'system' && s.source === 'screen' && !stream.getAudioTracks().length) {
     setHint('No sound was shared. Share the Entire screen and switch on “Also share system audio” in the picker, or pick an audio input under Sound.', true);
   }
-  for (const track of stream.getAudioTracks()) {
+  for (const track of state.mix ? state.mix.inputs : stream.getAudioTracks()) {
     // The audio device can fail after capture started (device unplugged, driver reset).
     track.addEventListener('ended', () => {
       report('broadcaster', `audio track ended: "${track.label}"`);
@@ -338,7 +422,7 @@ async function start() {
   ui.start.hidden = true;
   ui.start.disabled = false;
   ui.stop.hidden = false;
-  for (const el of [ui.source, ui.codec, ui.audioSource, ui.findAudio, ui.streamKey]) el.disabled = true;
+  for (const el of [ui.source, ui.codec, ui.audioSource, ui.micSource, ui.findAudio, ui.streamKey]) el.disabled = true;
 
   state.signaling = connectSignaling('broadcaster', {
     hello() {
@@ -372,6 +456,13 @@ async function start() {
   state.statsTimer = setInterval(collectStats, 1000);
 }
 
+function closeMixer() {
+  state.mix?.inputs.forEach((t) => t.stop());
+  state.mix = null;
+  state.audioCtx?.close().catch(() => {});
+  state.audioCtx = null;
+}
+
 function stop(reason = 'Stop button') {
   if (state.stream) report('broadcaster', 'stopped: ' + reason);
   clearInterval(state.statsTimer);
@@ -381,6 +472,7 @@ function stop(reason = 'Stop button') {
   closeAllPeers();
   state.stream?.getTracks().forEach((t) => t.stop());
   state.stream = null;
+  closeMixer();
   state.testPattern?.stop();
   state.testPattern = null;
 
@@ -390,7 +482,7 @@ function stop(reason = 'Stop button') {
   ui.start.disabled = false;
   ui.stop.hidden = true;
   ui.viewerCount.textContent = '0';
-  for (const el of [ui.source, ui.codec, ui.audioSource, ui.findAudio, ui.streamKey]) el.disabled = false;
+  for (const el of [ui.source, ui.codec, ui.audioSource, ui.micSource, ui.findAudio, ui.streamKey]) el.disabled = false;
   setStatus('offline');
   renderRows();
 }
@@ -645,6 +737,19 @@ ui.copyUrl.addEventListener('click', async () => {
 ui.bitrate.addEventListener('input', () => (ui.bitrateOut.textContent = ui.bitrate.value + ' Mbps'));
 for (const el of document.querySelectorAll('[data-live]')) el.addEventListener('change', applyLiveSettings);
 for (const el of [ui.source, ui.codec]) el.addEventListener('change', saveSettings);
+ui.micSource.addEventListener('change', () => {
+  updateMixUi();
+  saveSettings();
+});
+for (const el of [ui.gameVol, ui.micVol]) {
+  el.addEventListener('input', applyMixLevels);
+  el.addEventListener('change', saveSettings);
+}
+ui.micMute.addEventListener('click', () => {
+  state.micMuted = !state.micMuted;
+  applyMixLevels();
+  if (state.stream) report('broadcaster', state.micMuted ? 'microphone muted' : 'microphone unmuted');
+});
 ui.audioSource.addEventListener('change', () => {
   state.autoNoSound = false;
   saveSettings();

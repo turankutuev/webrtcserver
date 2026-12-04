@@ -75,6 +75,7 @@ The page starts playing as soon as the stream goes live, and reconnects by itsel
 | When the network or CPU can't keep up | “Keep frame rate” for games, “Keep sharpness” for text. |
 | Video codec | H.264 is usually hardware encoded (NVENC, Quick Sync, AMF), so it costs the game the least. |
 | Sound | *System sound* (Chrome/Edge on Windows, when sharing the entire screen), *No sound*, or an audio input such as Stereo Mix or a virtual cable (press *Show audio inputs* first). |
+| Microphone (commentary) | Adds a microphone on top of the game sound. *Game volume*, *Mic volume* and *Mute mic* work while live. |
 
 Resolution, frame rate, bitrate and the frame-rate/sharpness choice can be changed while live.
 Source, codec, sound and the key need Stop → Start.
@@ -158,10 +159,11 @@ run `docker compose up -d` to apply it.
 **“Screen capture needs HTTPS.”** Use the `https://…:8443/broadcast` link the page shows.
 
 **“Could not start audio source” / “Streaming without sound”.**
-Windows would not let the browser record the sound output. The page then streams the picture
-without sound and asks you to pick the screen once more. To get sound back: in Windows Sound
+Windows would not let the browser record the sound output. The page switches Sound to *No sound*;
+press Start again to stream the picture without sound. To get sound back: in Windows Sound
 settings select a working output device (speakers or headphones plugged in), turn off
-*Allow applications to take exclusive control* for it, close apps that hold the audio device,
+*Allow applications to take exclusive control* for it, set its default format to
+2 channel, 16 bit, 48000 Hz, turn off spatial sound, close apps that hold the audio device,
 restart the browser, then Stop and Start again.
 
 If system sound still fails, use an audio input instead:

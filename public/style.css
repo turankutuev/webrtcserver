@@ -140,6 +140,17 @@ input[type="range"] { accent-color: var(--accent); }
 .field > label > span { color: var(--muted); font-size: 13px; }
 .field > small { font-size: 12px; line-height: 1.4; }
 .field > button.small { align-self: flex-start; }
+.mix {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+.mix button { align-self: flex-start; }
+.mix button[aria-pressed="true"] { border-color: var(--live); color: #ff7b7f; font-weight: 600; }
 .check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; }
 .check input { margin-top: 3px; accent-color: var(--accent); }
 .check small { display: block; }
