@@ -4,17 +4,19 @@ Stream one PC's screen (and system sound) to any number of browsers on the same
 local network, with low latency. Made for LAN game nights: put it on the LAN server,
 stream the game PC, everyone watches in a browser.
 
-- **No install for viewers or for the streaming PC.** Both just use Chrome/Edge (viewers can also use Firefox or Safari).
-- **No npm packages.** Plain Node.js; one small Docker image.
-- **Low latency.** WebRTC over the LAN, usually 50–150 ms glass to glass.
-- **Light on the server.** The server only introduces the browsers to each other. Video goes
-  straight from the streaming PC to each viewer, and the streaming PC does the encoding.
+- **Two ways to stream.** With **OBS Studio** (recommended for games: it records the game's sound
+  directly, encodes once, and the server copies the stream to every viewer), or straight from
+  **Chrome/Edge** with nothing to install.
+- **Viewers install nothing.** Any browser on the LAN: Chrome, Edge, Firefox, Safari, phones.
+- **No npm packages.** Plain Node.js, plus the MediaMTX container for OBS.
+- **Low latency.** WebRTC over the LAN: about 0.2–0.5 s with OBS, 50–150 ms from the browser.
 
 ```
- Game PC (Chrome/Edge)              LAN server (Docker)              Viewers (any browser)
- https://SERVER:8443/broadcast ──►  signaling only, :8080 / :8443  ◄── http://SERVER:8080
-            │                                                              ▲
-            └──────────────── video + audio, peer-to-peer ─────────────────┘
+ OBS (game PC) ──WHIP :8080/whip──►  LAN server (Docker)  ──WebRTC──►  Viewers (any browser)
+                                     web + signaling :8080/:8443        http://SERVER:8080
+                                     MediaMTX, media on UDP 8189
+
+ or: Chrome/Edge https://SERVER:8443/broadcast ── video peer-to-peer to each viewer ──►
 ```
 
 ## Deploy on the LAN server (Docker)
@@ -31,10 +33,13 @@ docker compose up -d --build
 docker compose logs            # shows the URLs
 ```
 
-If the server has a firewall, open the two ports (example for `ufw`):
+This starts two containers: `lan-screen-stream` (web pages, signaling, stream key) and
+`lan-screen-stream-media` (MediaMTX, receives OBS and sends it to the viewers).
+
+If the server has a firewall, open the ports (example for `ufw`):
 
 ```bash
-sudo ufw allow 8080/tcp && sudo ufw allow 8443/tcp
+sudo ufw allow 8080/tcp && sudo ufw allow 8443/tcp && sudo ufw allow 8189/udp
 ```
 
 Update after a `git push`:
@@ -43,7 +48,27 @@ Update after a `git push`:
 git pull && docker compose up -d --build
 ```
 
-## Stream from the game PC
+## Stream with OBS (recommended for games)
+
+Needs OBS Studio 30 or newer on the game PC (<https://obsproject.com>).
+
+1. **Picture:** Sources › + › *Game Capture* (or *Display Capture*).
+2. **Game sound:** Sources › + › *Application Audio Capture* › pick the game (e.g. `[cs2.exe]`).
+   This records only the game, and works even where browsers can't capture system sound.
+   Mute *Desktop Audio* in the Audio Mixer so the sound isn't doubled.
+3. **Commentary (optional):** Settings › Audio › *Mic/Auxiliary Audio* = your microphone.
+4. **Settings › Stream:** Service *WHIP*, Server `http://<server-ip>:8080/whip`,
+   Bearer Token = the stream key from `.env`.
+5. **Settings › Output:** Output Mode *Advanced* › Streaming: encoder *NVIDIA NVENC H.264*
+   (or AMD/Intel H.264), Rate Control *CBR*, Bitrate *8000–12000 Kbps*, Keyframe Interval *1 s*.
+   **Settings › Video:** Output resolution 1920×1080, 60 FPS.
+6. Press **Start Streaming**. Viewers' pages start playing by themselves.
+
+The server log shows `OBS connected` and `OBS stream is live: H264 + Opus`. If it says
+`NO SOUND`, add an audio source in OBS. While a browser broadcast is running it has priority;
+viewers go back to OBS when it stops.
+
+## Stream from the browser (no OBS)
 
 1. Open `https://<server-ip>:8443/broadcast` in **Chrome or Edge**.
    (Opening `http://<server-ip>:8080/broadcast` redirects there.)
@@ -89,7 +114,10 @@ and what limits quality (`cpu` or `bandwidth`) if anything.
 
 ## How many viewers?
 
-The streaming PC encodes a separate copy for each viewer. That keeps latency low
+With OBS, the game PC encodes and uploads once; the server copies the stream to each viewer, so
+dozens of viewers are fine on a wired LAN.
+
+From the browser, the streaming PC encodes a separate copy for each viewer. That keeps latency low
 and needs no media server, but costs encoder time per viewer:
 
 - With hardware H.264, 5–10 viewers at 1080p60 is usually fine.
@@ -109,6 +137,10 @@ Set in `.env` (Docker) or as environment variables (plain Node):
 | `DATA_DIR` | `./data` (`/data` in Docker) | Where the generated certificate is stored. |
 | `HOST` | `0.0.0.0` | Address to listen on. |
 | `ALLOW_REMOTE_BROADCAST` | off | `1` lets any PC broadcast without a key. Not recommended. |
+| `MEDIA_URL`, `MEDIA_API` | empty (compose sets them) | MediaMTX's WebRTC and API addresses. Empty turns OBS streaming off. |
+
+`mediamtx.yml` configures MediaMTX. Its HTTP side listens only on 127.0.0.1, so OBS and viewers
+must go through this server (`/whip`, `/whep`), which checks the stream key. Media uses UDP 8189.
 
 ## Other ways to run it
 
@@ -147,6 +179,16 @@ git push -u origin main
 `.env` and `data/` are git-ignored, so the stream key and certificate stay out of the repository.
 
 ## Troubleshooting
+
+**OBS: "Failed to connect" / "Could not access the specified channel or stream key".**
+The Bearer Token must be the `STREAM_KEY`. The server log says `OBS rejected … Wrong stream key`.
+"Network error" or a log line `media server not reachable`: check `docker compose ps` shows both containers.
+
+**OBS is live, viewers stay on "Connecting to stream…".** UDP port 8189 on the server is blocked
+(`sudo ufw allow 8189/udp`), or the viewer's network blocks UDP.
+
+**OBS stream has no sound.** Add *Application Audio Capture* for the game in OBS and check its meter
+moves in the Audio Mixer. The server log line `OBS stream is live: …` lists the tracks.
 
 **Viewers see “Connecting to stream…” forever.**
 The game PC or a viewer PC blocks WebRTC traffic. On Windows, set the network to *Private*
@@ -201,10 +243,11 @@ down when the tab is hidden. Keep the tab visible while testing. Real screen cap
 ## Files
 
 ```
-server.js            HTTP/HTTPS server + signaling relay (no dependencies)
+server.js            HTTP/HTTPS server, signaling relay, OBS proxy and stream key check (no dependencies)
 public/              broadcaster page (broadcast.*), viewer page (index.html, viewer.js), shared code, styles
 Dockerfile           node:22-alpine image, runs as non-root, healthcheck
-compose.yaml         host networking, cert volume, settings from .env
+compose.yaml         host networking, cert volume, settings from .env, MediaMTX for OBS
+mediamtx.yml         MediaMTX settings (WHIP in from OBS, WHEP out to viewers)
 .env.example         copy to .env
 start.bat, start.sh  run everything on one PC without Docker
 ```
